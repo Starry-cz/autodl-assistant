@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, session, shell } from 'electron';
 import { redact, messageOf } from '../src/errors.mjs';
 import { compareVersions } from '../src/updates.mjs';
 import { allowsNotification, createExitController, desktopPaths, navigationKind } from './lifecycle.mjs';
@@ -98,12 +98,14 @@ async function startDesktop() {
       : '未找到桌面版开发浏览器，请先运行项目的桌面浏览器准备命令。');
   }
   const { createApplication } = await import('../src/server.mjs');
-  // 桌面窗口共用网页界面，但更新入口应推荐带运行环境的桌面安装包。
-  backend = createApplication({ runtimeDir: paths.runtime, restoreSession: true, updatesOptions: { channel: 'desktop' },
+  // 查询和下载都使用系统网络设置。独立内存会话不携带工作台的登录信息，也不缓存附件重定向。
+  const updateSession = session.fromPartition('autodl-updates', { cache: false });
+  const fetchUpdate = (url, init) => updateSession.fetch(url, { ...init, credentials: 'omit' });
+  backend = createApplication({ runtimeDir: paths.runtime, restoreSession: true, updatesOptions: { channel: 'desktop', fetchImpl: fetchUpdate },
     onStop: () => { void exitController.request(); },
     onInstallUpdate: async ({ release, report, assertReady, quiesce }) => {
       if (!app.isPackaged) throw new Error('桌面开发模式请更新源码后重新启动；自动安装用于正式桌面包');
-      const prepared = await prepareDesktopUpdate({ release, userData: paths.userData, runtimeDir: paths.runtime, report });
+      const prepared = await prepareDesktopUpdate({ release, userData: paths.userData, runtimeDir: paths.runtime, report, fetchImpl: fetchUpdate });
       await quiesce();
       assertReady();
       report({ status: 'switching', phase: 'restart', message: '正在保存本地状态并切换新版桌面程序…', targetVersion: release.latestVersion });
@@ -158,7 +160,7 @@ async function startDesktop() {
   await mainWindow.loadURL(localOrigin);
   showWindow();
   const upgradeResult = desktopUpgradeResult(paths.userData);
-  if (upgradeResult?.status === 'error' && compareVersions(upgradeResult.version, app.getVersion()) === 1) {
+  if (upgradeResult?.status === 'error' && upgradeResult.phase !== 'download' && compareVersions(upgradeResult.version, app.getVersion()) === 1) {
     void dialog.showMessageBox(mainWindow, { type: 'warning', title: '更新未完成', message: upgradeResult.message,
       detail: '旧版本及本地登录、任务文件仍保留。检查网络和磁盘后，可以在版本与更新中重试。' });
   }

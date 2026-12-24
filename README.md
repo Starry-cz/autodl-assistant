@@ -4,7 +4,7 @@
 
 已有实例因缺卡无法开机时，可以在同一个任务里同时等待两种机会：原机有卡就尝试直接开机，同区同规格的主机先有卡就尝试克隆。
 
-[**下载 Windows 安装包**](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.2/autodl-assistant-desktop-2.2.2-setup-x64.exe) · [其他安装方式](#installation) · [开始使用](#first-use) · [通知设置](#notifications) · [软件更新](#updates) · [常见问题](#faq)
+[**下载 Windows 安装包**](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.3/autodl-assistant-desktop-2.2.3-setup-x64.exe) · [其他安装方式](#installation) · [开始使用](#first-use) · [通知设置](#notifications) · [软件更新](#updates) · [常见问题](#faq)
 
 ## 主要功能
 
@@ -34,12 +34,12 @@
 
 - **系统：**Windows 10/11 x64。连接 AutoDL 需要联网，本机无需独立显卡。
 - **环境：**上述方式均无需提前安装 Node.js、npm 或 Git。网页版会按需下载运行环境和浏览器组件。
-- **下载版本：**本文链接对应 [v2.2.2 正式版](https://github.com/Starry-cz/autodl-assistant/releases/tag/v2.2.2)。
+- **下载版本：**本文链接对应 [v2.2.3 正式版](https://github.com/Starry-cz/autodl-assistant/releases/tag/v2.2.3)。
 
 <a id="method-1"></a>
 ### 1. EXE 安装包
 
-1. [下载桌面安装包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.2/autodl-assistant-desktop-2.2.2-setup-x64.exe)。文件名以 **setup-x64.exe** 结尾。
+1. [下载桌面安装包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.3/autodl-assistant-desktop-2.2.3-setup-x64.exe)。文件名以 **setup-x64.exe** 结尾。
 2. 双击 EXE，等待安装完成。程序安装到当前 Windows 用户，无需管理员权限。
 3. 打开桌面或开始菜单中的 **AutoDL助手桌面版**，按[开始使用](#first-use)连接账号。
 4. **以后启动：**打开 **AutoDL助手桌面版** 快捷方式。
@@ -50,7 +50,7 @@
 <a id="method-2"></a>
 ### 2. 便携 ZIP
 
-1. [下载完整便携包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.2/autodl-assistant-desktop-2.2.2-win-x64.zip)。文件名以 **win-x64.zip** 结尾。
+1. [下载完整便携包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.3/autodl-assistant-desktop-2.2.3-win-x64.zip)。文件名以 **win-x64.zip** 结尾。
 2. 右键 ZIP，选择 **全部解压**，保存到有写入权限的固定文件夹。
 3. 打开解压后的文件夹，双击 **AutoDL Assistant.exe**，按[开始使用](#first-use)连接账号。
 4. **以后启动：**打开该文件夹中的 **AutoDL Assistant.exe**，也可为它创建桌面快捷方式。
@@ -61,7 +61,7 @@
 <a id="method-3"></a>
 ### 3. 源码 ZIP
 
-1. [下载完整源码包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.2/autodl-assistant-v2.2.2.zip)。
+1. [下载完整源码包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.3/autodl-assistant-v2.2.3.zip)。
 2. 右键 ZIP，选择 **全部解压**，保存到有写入权限的固定目录，例如 `D:\AutoDL助手`。
 3. 打开项目文件夹，找到 **启动抢卡助手.cmd**；同一层应有 `package.json`、`public`、`src` 和 `scripts`。
 4. 双击 **启动抢卡助手.cmd**。保持联网，等待环境准备完成并显示“启动成功”。
@@ -74,7 +74,7 @@
 <a id="method-4"></a>
 ### 4. 单文件在线安装
 
-1. [下载在线安装文件](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.2/autodl-assistant-setup.cmd)：**autodl-assistant-setup.cmd**。
+1. [下载在线安装文件](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.3/autodl-assistant-setup.cmd)：**autodl-assistant-setup.cmd**。
 2. 双击该文件并保持联网，等待程序与运行环境下载完成。
 3. 默认安装到 `%LOCALAPPDATA%\AutoDL-Assistant`。将此路径粘贴到资源管理器地址栏即可打开安装目录。
 4. 出现“安装和启动完成”后，浏览器会打开助手页面，按[开始使用](#first-use)连接账号。
@@ -90,7 +90,7 @@
 2. 复制下面的命令到 PowerShell，按回车下载安装脚本：
 
    ```powershell
-   Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Starry-cz/autodl-assistant/v2.2.2/install.ps1" -OutFile "$env:TEMP\install-autodl.ps1"
+   Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Starry-cz/autodl-assistant/v2.2.3/install.ps1" -OutFile "$env:TEMP\install-autodl.ps1"
    ```
 
 3. 下载完成后，执行第二条命令：
@@ -199,9 +199,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install-autod
 2. 出现新版本提示后，查看更新说明，点击 **更新并重启**。
 3. 等待更新完成，网页自动刷新，桌面窗口重新打开。以后继续使用原快捷方式或启动文件即可。
 
-更新保留登录资料、任务记录、配置和日志。暂停任务保持暂停；会话过期或任务需要核对时，按页面提示处理。更新后可在任务队列确认运行状态。
+更新保留登录资料、任务记录、配置和日志。暂停任务保持暂停。会话过期或任务需要核对时，按页面提示处理。更新后可在任务队列确认运行状态。
 
-任务正在提交或核对时，请等待操作完成再更新。下载失败可按页面提示重试。需要手动安装时，先停止任务并完全退出程序，再安装发布页中的 EXE；网页版可运行在线安装脚本，并用 `-InstallDir` 指定原安装目录。
+任务正在提交或核对时，请等待操作完成再更新。桌面版从 v2.2.3 起使用系统网络设置检查和下载更新，遇到短暂断网或文件下载不完整时会自动重试一次。
+
+如果旧版提示 `fetch failed`，先点击 **重试更新**。仍然失败时，下载[桌面安装包](https://github.com/Starry-cz/autodl-assistant/releases/download/v2.2.3/autodl-assistant-desktop-2.2.3-setup-x64.exe)，停止本地监测并从托盘完全退出助手，再运行安装包。网页版可运行在线安装脚本，并用 `-InstallDir` 指定原安装目录。
 
 <a id="data"></a>
 ## 运行与数据保存

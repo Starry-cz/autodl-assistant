@@ -13,11 +13,52 @@ const execute = promisify(execFile);
 const pointerPath = userData => path.join(userData, 'active-desktop.json');
 const resultPath = userData => path.join(userData, 'desktop-upgrade-result.json');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-function writeResult(plan, status, message = '') {
-  const result = { status, version: plan.version, targetVersion: plan.version, phase: 'restart', message, error: status === 'error' ? message : null, at: Date.now() };
+function writeResult(plan, status, message = '', phase = 'restart') {
+  const result = { status, version: plan.version, targetVersion: plan.version, phase, message, error: status === 'error' ? message : null, at: Date.now() };
   fs.writeFileSync(resultPath(plan.userData), JSON.stringify(result));
   // 公共健康接口读取同一结果，外部浏览器连接桌面端口时也能结束等待并显示错误。
   fs.writeFileSync(path.join(plan.runtimeDir, 'upgrade-status.json'), JSON.stringify(result));
+}
+
+async function downloadArchive({ url, archive, fetchImpl, progress }) {
+  // 两次尝试共用总时限。只重试公开附件，不能重复执行解压、切换或任何任务操作。
+  const signal = AbortSignal.timeout(15 * 60 * 1000);
+  for (const retry of [false, true]) {
+    if (retry) {
+      progress('桌面更新包下载中断，正在自动重试一次…');
+      await delay(1000);
+    }
+    let response, received = 0, lastPercent = -1;
+    try {
+      response = await fetchImpl(url, { signal });
+      if (response.status !== 200 || !response.body) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('桌面更新包下载失败：HTTP ' + response.status);
+      }
+      const size = Number(response.headers.get('content-length'));
+      await pipeline(Readable.fromWeb(response.body), new Transform({ transform(chunk, _encoding, callback) {
+        received += chunk.length;
+        const percent = size > 0 ? Math.min(100, Math.floor(received / size * 20) * 5) : null;
+        if (percent !== null && percent !== lastPercent) {
+          lastPercent = percent;
+          progress(`正在下载桌面更新包 ${percent}%`);
+        }
+        callback(null, chunk);
+      } }), fs.createWriteStream(archive, { flags: 'wx' }));
+      if (received > 0 && (!size || received === size)) return;
+      throw new Error('桌面更新包下载不完整');
+    } catch (error) {
+      if (signal.aborted || error.name === 'TimeoutError') throw new Error('桌面更新包下载超时，请检查网络后重试。');
+      // 磁盘写入失败或附件不存在时不重复下载，也不在更新记录中暴露本地路径。
+      if (error.code === 'ENOSPC') throw new Error('磁盘空间不足，请清理空间后重试更新。');
+      if (error.path || ['open', 'write', 'writev', 'close'].includes(error.syscall)) throw new Error('无法保存桌面更新包，请检查磁盘空间和目录权限后重试。');
+      const status = response?.status;
+      const httpError = status !== undefined && status !== 200;
+      if (httpError && (retry || ![408, 500, 502, 503, 504].includes(status))) throw error;
+      if (retry) throw new Error('桌面更新包下载失败，请检查网络或系统代理后重试，也可手动下载安装包。');
+      await fs.promises.rm(archive, { force: true });
+    }
+  }
 }
 
 // 安装版和便携版均使用完整桌面 ZIP，程序与登录/任务目录始终分离。
@@ -27,24 +68,19 @@ export async function prepareDesktopUpdate({ release, userData, runtimeDir = pat
   const expected = `https://github.com/Starry-cz/autodl-assistant/releases/download/v${version}/autodl-assistant-desktop-${version}-win-x64.zip`;
   if (compareVersions(version, release.currentVersion) !== 1 || release.downloads?.desktopPortable !== expected) throw new Error('未找到可安装的正式桌面新版');
   const updatesDir = path.join(userData, 'updates');
-  writeResult({ userData, runtimeDir, version }, 'preparing');
+  const plan = { userData, runtimeDir, version };
+  writeResult(plan, 'preparing', '', 'download');
   // 独立目录避免失败下载覆盖正在运行的版本，也允许网络恢复后重新尝试。
   return withUpgradeStage(updatesDir, 'desktop-' + version + '-', async stage => {
     const archive = path.join(stage, 'desktop.zip'), target = path.join(stage, 'app');
-    report({ status: 'preparing', phase: 'download', message: '正在下载完整桌面更新包…', targetVersion: version });
-    const response = await fetchImpl(expected, { signal: AbortSignal.timeout(15 * 60 * 1000) });
-    if (!response.ok || !response.body) throw new Error('桌面更新包下载失败：HTTP ' + response.status);
-    const size = Number(response.headers.get('content-length'));
-    let received = 0, lastPercent = -1;
-    await pipeline(Readable.fromWeb(response.body), new Transform({ transform(chunk, _encoding, callback) {
-      received += chunk.length;
-      const percent = size > 0 ? Math.min(100, Math.floor(received / size * 20) * 5) : null;
-      if (percent !== null && percent !== lastPercent) {
-        lastPercent = percent;
-        report({ status: 'preparing', phase: 'download', message: `正在下载桌面更新包 ${percent}%`, targetVersion: version });
-      }
-      callback(null, chunk);
-    } }), fs.createWriteStream(archive, { flags: 'wx' }));
+    const progress = message => report({ status: 'preparing', phase: 'download', message, targetVersion: version });
+    progress('正在下载完整桌面更新包…');
+    try { await downloadArchive({ url: expected, archive, fetchImpl, progress }); }
+    catch (error) {
+      writeResult(plan, 'error', error.message, 'download');
+      throw error;
+    }
+    writeResult(plan, 'preparing', '', 'prepare');
     report({ status: 'preparing', phase: 'prepare', message: '正在解压并检查新版运行环境…', targetVersion: version });
     // 仅对解压子进程放开脚本策略，使 Windows 默认 Restricted 下也能加载内置 Archive 模块。
     await run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath $env:AUTODL_UPDATE_ARCHIVE -DestinationPath $env:AUTODL_UPDATE_TARGET"], {

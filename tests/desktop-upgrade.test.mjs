@@ -50,13 +50,72 @@ test('桌面更新先下载及预检，路径通过环境变量传递，不触�
   assert.equal(fs.existsSync(path.join(plan.userData, 'active-desktop.json')), false);
 });
 
+test('连接失败或下载中断时自动重试一次，只解压完整的新包', async t => {
+  for (const failure of ['connect', 'stream', 'truncated']) {
+    const plan = fixture(t), events = [];
+    let requests = 0, extracts = 0;
+    const prepared = await prepareDesktopUpdate({ userData: plan.userData, release, report: value => events.push(value), platform: 'win32', arch: 'x64',
+      fetchImpl: async (url, { signal }) => {
+        assert.equal(url, release.downloads.desktopPortable);
+        assert.ok(signal instanceof AbortSignal);
+        if (++requests > 1) return new Response('full');
+        if (failure === 'connect') throw new TypeError('fetch failed');
+        if (failure === 'stream') return new Response(new ReadableStream({ start(controller) {
+          controller.enqueue(new Uint8Array([1])); controller.error(new Error('net::ERR_CONNECTION_RESET'));
+        } }));
+        return new Response('part', { headers: { 'content-length': '20' } });
+      },
+      run: async (file, args, { env }) => {
+        if (file !== 'powershell.exe') return;
+        extracts++;
+        assert.equal(fs.readFileSync(env.AUTODL_UPDATE_ARCHIVE, 'utf8'), 'full');
+        const root = path.join(env.AUTODL_UPDATE_TARGET, 'resources', 'app');
+        fs.mkdirSync(root, { recursive: true });
+        fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'autodl-gpu-watch', version: '9.0.0' }));
+        fs.writeFileSync(path.join(env.AUTODL_UPDATE_TARGET, 'AutoDL Assistant.exe'), 'synthetic');
+      },
+    });
+    assert.equal(prepared.version, '9.0.0');
+    assert.equal(requests, 2);
+    assert.equal(extracts, 1);
+    assert.ok(events.some(event => event.phase === 'download' && /重试/.test(event.message)));
+  }
+});
+
+test('连续下载失败后给出中文提示，保留原任务且不记录下载地址', async t => {
+  const plan = fixture(t);
+  let requests = 0;
+  const before = fs.readdirSync(path.join(plan.userData, 'updates'));
+  await assert.rejects(prepareDesktopUpdate({ userData: plan.userData, release, report() {}, platform: 'win32', arch: 'x64',
+    fetchImpl: async () => { requests++; throw new TypeError('fetch failed https://example.com/private'); },
+    run: async () => assert.fail('不能解压失败的下载'),
+  }), /下载.*网络.*重试/);
+  assert.equal(requests, 2);
+  const saved = desktopUpgradeResult(plan.userData);
+  assert.equal(saved.status, 'error');
+  assert.equal(saved.phase, 'download');
+  assert.doesNotMatch(saved.message, /fetch failed|https:/);
+  assert.deepEqual(fs.readdirSync(path.join(plan.userData, 'updates')), before);
+  assert.equal(fs.readFileSync(path.join(plan.runtimeDir, 'state.json'), 'utf8'), '{"syntheticTask":"keep"}');
+});
+
 test('下载失败、非Windows x64和不匹配附件都不会继续解压或激活', async t => {
   const plan = fixture(t);
-  let runs = 0;
-  const args = { userData: plan.userData, release, report() {}, platform: 'win32', arch: 'x64', run: async () => { runs++; }, fetchImpl: async () => new Response('', { status: 503 }) };
+  let runs = 0, requests = 0;
+  const args = { userData: plan.userData, release, report() {}, platform: 'win32', arch: 'x64', run: async () => { runs++; },
+    fetchImpl: async () => { requests++; return new Response('', { status: 503 }); } };
   await assert.rejects(prepareDesktopUpdate(args), /HTTP 503/);
+  assert.equal(requests, 2);
+  await assert.rejects(prepareDesktopUpdate({ ...args, fetchImpl: async () => { requests++; return new Response('', { status: 404 }); } }), /HTTP 404/);
+  assert.equal(requests, 3, '附件不存在时不重复下载');
+  await assert.rejects(prepareDesktopUpdate({ ...args, fetchImpl: async () => {
+    requests++;
+    throw Object.assign(new Error('write failed'), { code: 'ENOSPC', syscall: 'write' });
+  } }), /磁盘空间不足/);
+  assert.equal(requests, 4, '磁盘写入出错时不重复下载');
   await assert.rejects(prepareDesktopUpdate({ ...args, arch: 'arm64' }), /Windows x64/);
   await assert.rejects(prepareDesktopUpdate({ ...args, release: { ...release, downloads: { desktopPortable: 'https://example.com/anything.zip' } } }), /正式桌面新版/);
+  assert.equal(requests, 4);
   assert.equal(runs, 0);
   assert.equal(fs.existsSync(path.join(plan.userData, 'active-desktop.json')), false);
 });
