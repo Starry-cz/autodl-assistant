@@ -509,7 +509,8 @@ export function createApplication({ runtimeDir = process.env.AUTODL_RUNTIME_DIR 
             const result=await adapters.autodl.logout();
             if(data.clearCredentials===true) {
               ai.clearKey();wallet.clearToken();
-              replaceNotificationSettings({webhookEnabled:false,wechatEnabled:false,rememberCredentials:false});store.save();
+              replaceNotificationSettings({webhookEnabled:false,wechatEnabled:false,rememberCredentials:false,
+                waitReminderHours:store.data.settings.waitReminderHours ?? 1});store.save();
             }
             return {...result,paused,credentialsCleared:data.clearCredentials===true};
           },{verifyIdentity:false}); // 登录已过期时仍必须允许正常退出和清除专用会话。

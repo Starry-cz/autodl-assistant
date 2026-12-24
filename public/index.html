@@ -264,11 +264,20 @@
   </section>
 </section>
 <section id="notifications" class="view hidden"><div class="page-heading"><div><h1>消息中心</h1></div><button id="read-notifications" class="button">全部标为已读</button></div><section class="panel" id="notification-list"></section></section>
-    <!-- 两个通知渠道共用一张表单；字段名保持不变，继续使用原来的保存接口。 -->
+    <!-- 等待提醒与两个通知渠道共用一张表单，统一保存。 -->
     <section id="settings" class="view settings-view hidden">
       <div class="page-heading"><div class="heading-title"><h1>通知</h1><button type="button" class="info-button" aria-label="通知渠道说明" data-help="站内消息始终保留，可额外启用 Webhook、微信和桌面提醒。"><span aria-hidden="true">i</span></button></div></div>
       <section class="panel settings-panel">
         <form id="settings-form">
+          <div class="settings-reminder">
+            <div>
+              <label for="wait-reminder">未抢到卡提醒</label>
+              <p id="wait-reminder-hint" class="hint">适用于新租、已有实例开机、同区克隆和组合任务。提醒后继续监测，原定时限不变。</p>
+            </div>
+            <select id="wait-reminder" name="waitReminderHours" aria-describedby="wait-reminder-hint">
+              <option value="1">每 1 小时</option><option value="2">每 2 小时</option><option value="0">关闭</option>
+            </select>
+          </div>
           <div class="settings-channels">
             <section class="settings-channel" aria-labelledby="webhook-channel-title">
               <div class="channel-heading">

@@ -611,6 +611,10 @@ textarea { resize: vertical; line-height: 1.65; }
 .in-settings { --workspace-width: 1200px; }
 #ai > .page-heading p { max-width: 72ch; }
 .settings-panel { max-width: none; padding: 0; border: 0; border-radius: 0; }
+.settings-reminder { display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; padding: 20px 0; border-top: 1px solid var(--line); }
+.settings-reminder label { margin-bottom: 4px; font-weight: 600; }
+.settings-reminder .hint { margin: 0; }
+.settings-reminder select { flex: none; width: 150px; margin: 0; }
 .settings-channels { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .settings-channel { display: flex; flex-direction: column; min-width: 0; padding: 24px 24px 24px 0; }
 .settings-channel + .settings-channel { padding-left: 24px; padding-right: 0; border-left: 1px solid var(--line); }
@@ -867,6 +871,8 @@ input[type=number], .ledger-table, .market-host-table { font-variant-numeric: ta
   .log { flex-direction: column; gap: 1px; }
   .settings-panel { padding: 0; }
   .ai-panel { padding: 20px 16px; }
+  .settings-reminder { flex-direction: column; align-items: stretch; }
+  .settings-reminder select { width: 100%; }
   .settings-channels { grid-template-columns: minmax(0,1fr); }
   .settings-channel, .settings-channel + .settings-channel { padding: 24px 0; border-left: 0; }
   .settings-channel + .settings-channel { border-top: 1px solid var(--line); }

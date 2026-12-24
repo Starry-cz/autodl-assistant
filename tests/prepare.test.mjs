@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
+import { AppError } from '../src/errors.mjs';
 import { testConfig } from './fixtures/config.mjs';
 import { fixture as engineFixture } from './helpers.mjs';
 
@@ -74,6 +75,27 @@ test('候选已消失或前页库存/型号/价格变差时仍拒绝，不选择
     const f = fixture(mode, [[candidate || row('other0')], [row('other1')]]);
     await assert.rejects(f.prepare(), error => error.code === 'RESOURCE_GONE');
     assert.deepEqual(f.view.selected, []); assert.equal(f.adapter.prepared, null);
+    assert.equal(f.view.baselineClosed, 1);
+  }
+});
+
+test('新租与克隆准备时地区、型号、卡数或候选主机转为禁用，均按竞争失败继续监测', async () => {
+  for (const mode of ['create', 'clone']) for (const blocked of ['北京B区', 'RTX 4090', '1', 'target']) {
+    const f = fixture(mode, [[row('target')]], 0);
+    f.adapter.radio = f.adapter.selectModel = async name => {
+      if (name === blocked) throw new AppError('OPTION_DISABLED', '选项已变灰');
+    };
+    await assert.rejects(f.prepare, error => error.code === 'RESOURCE_GONE' && error.race === true);
+    assert.equal(f.adapter.prepared, null);
+    assert.equal(f.view.baselineClosed, 1);
+  }
+});
+
+test('计费方式、镜像不可用或选项身份不明不能归为普通缺卡', async () => {
+  for (const [step, code] of [['radio', 'OPTION_DISABLED'], ['selectImage', 'OPTION_DISABLED'], ['selectModel', 'DOM_CHANGED']]) {
+    const f = fixture('create', [[row('target')]], 0);
+    f.adapter[step] = async () => { throw new AppError(code, '需要核对设置'); };
+    await assert.rejects(f.prepare, error => error.code === code && !error.race);
     assert.equal(f.view.baselineClosed, 1);
   }
 });

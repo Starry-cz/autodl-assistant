@@ -225,7 +225,19 @@ try {
     <div class="el-message-box" style="display:none"><div class="el-message-box__message">确认开机吗？</div>
       <button id="confirm-on">确定</button><button>取消</button></div>
     <script>
-      document.querySelector('#power-on').onclick = () => { document.querySelector('.el-message-box').style.display = 'block'; };
+      document.querySelector('#power-on').onclick = () => {
+        const kind = document.body.dataset.shortage;
+        if (!kind) { document.querySelector('.el-message-box').style.display = 'block'; return; }
+        setTimeout(() => {
+          const notice = document.createElement('div');
+          notice.className = kind;
+          notice.innerHTML = '该主机空闲GPU不足 实例GPU需求数量：1 卡 主机GPU空闲数量：0 卡'
+            + '<button>克隆实例</button><button>无卡模式开机</button><button>等待GPU释放</button>';
+          notice.onclick = () => { document.body.dataset.unexpected = 'clicked'; };
+          document.body.append(notice);
+          if (kind === 'el-message') setTimeout(() => notice.remove(), 1500);
+        }, 150);
+      };
       document.querySelector('#confirm-on').onclick = async () => {
         await window.recordConfirmation();
         document.querySelector('.el-message-box').style.display = 'none';
@@ -239,8 +251,20 @@ try {
   // 备注里的另一实例 ID 不能替代当前行主键，即使型号、地区完全相同。
   await assert.rejects(platform.findInstanceRow('target0001-abcdef01', 'RTX 4090'));
   assert.equal(marked, false);
-  const result = await platform.boot({ config: { mode: 'boot', sourceId: 'synthetic001-abcdef01',
-    regions: ['北京B区'], gpuModel: 'RTX 4090', gpuCount: 1 } }, () => { marked = true; });
+  const bootTask = { config: { mode: 'boot', sourceId: 'synthetic001-abcdef01',
+    regions: ['北京B区'], gpuModel: 'RTX 4090', gpuCount: 1 } };
+  for (const kind of ['el-dialog', 'el-message']) {
+    await platformPage.evaluate(value => { document.body.dataset.shortage = value; }, kind);
+    const shortage = await platform.boot(bootTask, () => assert.fail('缺卡时不能确认开机'));
+    assert.equal(shortage.noStock, true);
+    assert.equal(confirmed, false);
+    assert.equal(await platformPage.getAttribute('body', 'data-unexpected'), null);
+    await platformPage.evaluate(() => {
+      document.querySelector('.el-dialog, .el-message')?.remove();
+      delete document.body.dataset.shortage;
+    });
+  }
+  const result = await platform.boot(bootTask, () => { marked = true; });
   assert.deepEqual(result, {});
   assert.equal(confirmed, true);
   assert.equal(await platformPage.locator('#platform-status').textContent(), '开机中');

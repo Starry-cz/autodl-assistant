@@ -52,10 +52,27 @@ const freshId = (i, baseline) => idsOf(i).find(id => !baseline.has(id)) || i.id;
 const hasId = (i, id) => idsOf(i).includes(id);
 // 平台拒绝创建时的提示：账户类问题需要人工处理，其余（库存不足、已被占用等）按竞争失败继续监测。
 const ACCOUNT_PROBLEM = /余额|欠费|充值|实名|认证|权限|封禁|冻结|限额|上限|配额/;
-// 点击后新出现的提示是否表示失败。AutoDL 的“该主机已租满”是无图标、标题为“错误”的通知（2026-10-29 用户截图）。
-const FAILURE_TEXT = /已租满|已满|租满|售罄|不足|不可用|无法创建|创建失败|开机失败|失败|错误|异常|请更换/;
+// 平台可能在打开确认框之前或确认之后告知缺卡。两处共用判断，账户限制始终优先。
+const BOOT_NO_STOCK = /已租满|GPU\s*(?:库存)?不足|(?:暂无|没有|无)\s*(?:可用|空闲)\s*(?:GPU|显卡)|(?:GPU|显卡)[^。；]{0,20}(?:库存不足|资源不足)|当前主机[^。；]{0,20}(?:库存不足|资源不足)/i;
+// 等待受理、条件询问或需要验证时，即使提到缺卡，也没有足够证据重试付费操作。
+const UNCERTAIN_FEEDBACK = /正在排队|排队中|已受理|请求处理中|正在处理|是否继续|人工验证|安全验证|验证码/;
+function bootFeedback({ toasts, dialogs }) {
+  const messages = [...toasts, ...dialogs];
+  const uncertain = messages.find(text => UNCERTAIN_FEEDBACK.test(text));
+  if (uncertain) return { message: uncertain, unclear: true };
+  const account = messages.find(text => ACCOUNT_PROBLEM.test(text));
+  if (account) return { message: account };
+  const message = messages[0];
+  if (message && BOOT_NO_STOCK.test(message))
+    return { noStock: true, message: '平台明确提示缺卡：' + redact(message) + '；继续等待原实例' };
+  return { message };
+}
+// 新租和克隆点击后，仅把独立的缺卡结论当成拒绝；条件说明、排队提示仍须保留提交记录。
+const GPU_REJECTION = /^(?:(?:错误|提示)[：:\s]*)?(?:(?:当前|该|所选|此)(?:主机|地区|区域)?)?\s*(?:(?:(?:空闲|可用)\s*)?(?:GPU|显卡)\s*(?:库存|资源)?\s*不足|(?:暂无|没有|无)\s*(?:可用|空闲)\s*(?:GPU|显卡))\s*(?:[，,。；;！!]\s*请(?:稍后再试|稍后重试|重新选择主机))?[。！!]?$/i;
 // 不是 Element 提示组件的新元素，只有出现这些明确的失败说法才算报错，避免把页面其他变化当成拒绝。
-const STRONG_FAILURE_TEXT = /已租满|租满|已满|售罄|库存不足|资源不足|GPU不足|余额不足|无法创建|创建失败|开机失败|请更换主机/;
+const STRONG_FAILURE_TEXT = new RegExp(/租满|已满|售罄|库存不足|资源不足|GPU不足|余额不足|无法创建|创建失败|开机失败|请更换主机/.source + '|' + GPU_REJECTION.source, 'i');
+// 点击后新出现的提示是否表示失败。AutoDL 的“该主机已租满”是无图标、标题为“错误”的通知（2026-10-29 用户截图）。
+const FAILURE_TEXT = new RegExp(/不足|不可用|失败|错误|异常|请更换/.source + '|' + STRONG_FAILURE_TEXT.source, 'i');
 // AutoDL 下单前的架构提示（如“Blackwell架构的GPU（如50系列等）, 该架构的GPU需使用CUDA12.8及以上版本的CUDA”）。
 // 这类问题换主机也解决不了，识别后停止任务并说明，不反复点击。
 const ARCH_DIALOG = /架构的\s*GPU[\s\S]{0,60}需使用\s*CUDA\s*\d/;
@@ -508,10 +525,15 @@ export class AutoDLBrowserAdapter {
     await this.markClickSignals();
     await start.click();
     const dialog = this.page.locator('.el-message-box:visible').filter({ hasText: '确认开机吗？' });
-    try { await dialog.waitFor({ state: 'visible', timeout: 8000 }); }
-    catch {
-      const signals = await this.clickSignals(), message = signals.dialogs[0] || signals.toasts[0];
-      fail('BOOT_CONFIRM', message || '没有出现“确认开机吗？”对话框；未确认开机，请查看专用浏览器');
+    // 缺卡时可能只有短暂提示，等满 8 秒再读会漏掉它。只观察本次点击后新出现的提示。
+    const deadline = Date.now() + 8000;
+    for (;;) {
+      const feedback = bootFeedback(await this.clickSignals());
+      if (feedback.noStock) return feedback;
+      if (feedback.unclear || feedback.message && !feedback.message.includes('确认开机吗？')) fail('BOOT_CONFIRM', feedback.message);
+      if (await dialog.count()) break;
+      if (Date.now() >= deadline) fail('BOOT_CONFIRM', '没有出现“确认开机吗？”对话框；未确认开机，请查看专用浏览器');
+      await sleep(100);
     }
     if (await dialog.count() !== 1) fail('BOOT_CONFIRM', '开机确认对话框不唯一，未确认');
     const confirm = dialog.getByRole('button', { name: '确定', exact: true });
@@ -522,11 +544,11 @@ export class AutoDLBrowserAdapter {
     mark();
     await confirm.click();
     for (let turn = 0; turn < 20; turn++) {
-      const signals = await this.clickSignals(), message = signals.toasts[0] || signals.dialogs[0];
+      const feedback = bootFeedback(await this.clickSignals());
+      if (feedback.noStock) return feedback;
+      const { message } = feedback;
+      if (feedback.unclear) fail('BOOT_UNCLEAR', '开机结果尚不明确：' + redact(message));
       if (message) {
-        // 缺卡是唯一自动重新提交的拒绝；余额、实名等其它错误留给用户处理。
-        if (!ACCOUNT_PROBLEM.test(message) && /已租满|GPU\s*(?:库存)?不足|(?:暂无|没有|无)\s*(?:可用|空闲)\s*(?:GPU|显卡)|(?:GPU|显卡)[^。；]{0,20}(?:库存不足|资源不足)|当前主机[^。；]{0,20}(?:库存不足|资源不足)/i.test(message))
-          return { noStock: true, message: '平台明确提示缺卡：' + redact(message) + '；继续等待原实例' };
         if (ACCOUNT_PROBLEM.test(message) || /开机失败|无法开机/.test(message))
           return { rejected: true, message: '平台拒绝开机：' + redact(message) };
         fail('BOOT_UNCLEAR', '开机确认后出现未识别的提示：' + redact(message));
@@ -932,14 +954,20 @@ export class AutoDLBrowserAdapter {
         else await this.goto(`${BASE}/create`);
       }
       // 复用时这些选项通常已是所需状态，只核对、不点击也不等待。
-      await this.radio('按量计费'); await this.radio(candidate.region); await this.selectModel(c.gpuModel); await this.radio(String(c.gpuCount));
-      // 主机排序可能把刚命中的候选移到更前页；先精确定位（必要时回第一页），再读取当前库存与报价。
-      // locateHost 已完成必要的翻页与加载等待；直接重读命中页，避免再次扫描并固定等待。
-      // 仍使用此刻 DOM 的库存、型号、驱动与价格，不沿用 probe 的旧候选快照。
-      await this.locateHost(candidate.id);
-      const current = (await this.readHosts(candidate.region, c.gpuModel)).find(h => h.id === candidate.id);
-      if (!current || candidateReasons(current,c,source).length) throw new AppError('RESOURCE_GONE', '候选主机库存或价格已改变，继续监测', RACE);
-      await this.radio(candidate.id);
+      await this.radio('按量计费');
+      let current;
+      try {
+        await this.radio(candidate.region); await this.selectModel(c.gpuModel); await this.radio(String(c.gpuCount));
+        // 主机排序可能变化；准确定位后重读命中页，不沿用 probe 的库存和报价。
+        await this.locateHost(candidate.id);
+        current = (await this.readHosts(candidate.region, c.gpuModel)).find(h => h.id === candidate.id);
+        if (!current || candidateReasons(current,c,source).length) throw new AppError('RESOURCE_GONE', '候选主机库存或价格已改变，继续监测', RACE);
+        await this.radio(candidate.id);
+      } catch (error) {
+        // 仅资源选项从可选变灰属于竞争；计费方式、镜像等配置问题仍需单独处理。
+        if (error.code !== 'OPTION_DISABLED') throw error;
+        throw new AppError('RESOURCE_GONE', messageOf(error) + '；本轮未提交，继续监测', RACE);
+      }
       // 有的主机要求多卡起租（rent_mode，如“该主机2卡起租”）：选中后平台会把 GPU 数量改大或让原数量不可选。
       // 这台主机满足不了任务的卡数，换下一台；不当作页面故障停下任务。
       await this.checkGpuCountKept(c.gpuCount);
@@ -1057,7 +1085,10 @@ export class AutoDLBrowserAdapter {
     if (this.prepared?.taskId !== t.id || this.prepared.quote !== quote) fail('PREPARATION','创建表单与当前任务不一致');
     if (Date.now() - quote.preparedAt > 60000) throw new AppError('QUOTE_STALE','报价已超过60秒，重新检查资源',RACE);
     await this.checkPage();
-    const selected = this.radioLabel(quote.host.id).locator('input[type=radio]');
+    const candidate = this.radioLabel(quote.host.id), matches = await candidate.count();
+    if (!matches) throw new AppError('RESOURCE_GONE', '候选主机已不在资源列表中，继续监测', RACE);
+    if (matches !== 1) fail('DOM_CHANGED', '候选主机选项不唯一，未提交');
+    const selected = candidate.locator('input[type=radio]');
     if (!(await selected.isChecked())) throw new AppError('SELECTION_CHANGED','候选主机选择已改变（可能已被占用），重新监测',RACE);
     const freshHosts = await this.readHosts(quote.host.region,t.config.gpuModel), host = freshHosts.find(h=>h.id===quote.host.id);
     const money = parseQuoteText(await this.page.locator('body').innerText());
@@ -1102,7 +1133,8 @@ export class AutoDLBrowserAdapter {
     // 明确识别出的平台拒绝（失败提示、余额不足等弹窗、架构与 CUDA 不符）：立即两次核对实例列表，没有新实例就清除记录继续监测。
     const arch = outcome.kind === 'dialog' && ARCH_DIALOG.test(outcome.message);
     // 错误样式也会用于网络超时等提示；只有明确的业务拒绝能证明这次点击失败。
-    const known = arch || ['rejected', 'dialog'].includes(outcome.kind) && STRONG_FAILURE_TEXT.test(outcome.message);
+    const known = arch || ['rejected', 'dialog'].includes(outcome.kind) && STRONG_FAILURE_TEXT.test(outcome.message)
+      && !UNCERTAIN_FEEDBACK.test(outcome.message);
     if (known) return this.confirmNotCreated(t, quote, outcome.message, { archBlocked: arch });
     // 其余情况（按钮仍在加载、没有识别出结果、未识别的弹窗）：请求可能仍在处理，保留提交记录，点击约 2 分钟后再读实例列表核对；
     // 不立即判定“未创建”，避免实例延迟出现时被当成未创建、下一轮又点一次而多租。
@@ -1140,7 +1172,11 @@ export class AutoDLBrowserAdapter {
       if (accepted()) return { kind: 'accepted' };
       const now = await this.clickSignals(), toast = now.toasts[0], dialog = now.dialogs[0];
       if (now.others?.length || now.button || now.path) last = { others: now.others?.length ? now.others : last.others, button: now.button, path: now.path };
-      if (dialog) return { kind: 'dialog', message: dialog };
+      // 缺卡与其他错误或确认弹窗同时出现，无法确定哪条对应本次提交，不清除点击记录。
+      const shortage = GPU_REJECTION.test(dialog || toast || '');
+      if (shortage && [...now.dialogs, ...now.toasts].some(text => !GPU_REJECTION.test(text)))
+        return { kind: 'unknown', others: [...now.dialogs, ...now.toasts], waitedMs: Date.now() - started };
+      if (dialog && !(busy(now) && shortage)) return { kind: 'dialog', message: dialog };
       if (toast && !(busy(now) && Date.now() < started + this.clickLoadingMs)) {
         // 报错后再观察片刻：若页面仍跳回实例列表，按已受理处理。
         for (const grace = Date.now() + this.rejectGraceMs; Date.now() < grace; await sleep(this.clickPollMs)) if (accepted()) return { kind: 'accepted' };

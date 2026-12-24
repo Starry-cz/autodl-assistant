@@ -109,7 +109,10 @@ export function normalizeConfig(input = {}) {
 }
 export function normalizeNotifications(input, previous = {}) {
   if(input.rememberCredentials !== undefined && typeof input.rememberCredentials !== 'boolean') fail('CONFIG','是否记住通知凭据必须为布尔值');
+  const waitReminderHours = input.waitReminderHours === undefined ? previous.waitReminderHours ?? 1 : input.waitReminderHours;
+  if (![0, 1, 2].includes(waitReminderHours)) fail('CONFIG', '未抢到卡提醒可选择每 1 小时、每 2 小时或关闭');
   const value = {
+    waitReminderHours,
     rememberCredentials: input.rememberCredentials === undefined ? previous.rememberCredentials !== false : input.rememberCredentials === true,
     webhookEnabled: input.webhookEnabled === true,
     webhookUrl: input.webhookUrl === '***' ? (previous.webhookUrl || '') : text(input.webhookUrl, 2048),

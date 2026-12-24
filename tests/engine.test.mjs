@@ -272,11 +272,12 @@ test('点击后结果不明确（没有确认未创建）：保留提交记录�
  await f.due(30000);assert.equal(f.task.state,'reconciling');assert.ok(f.store.data.notifications.some(n=>n.event==='ambiguous'));
  await f.due(100000);assert.equal(f.task.state,'reconciling');assert.equal(f.task.operation.stage,'click_started');
 });
-test('10分钟内连续被平台拒绝5次时提醒一次，仍继续监测',async t=>{
+test('短时间内连续五次明确缺卡只记录日志，按等待时长提醒并继续抢卡',async t=>{
  const f=fixture(t);f.store.patch(f.task,{submitRejections:[1,2,3,4].map(i=>({at:f.clock()-i*1000,message:'合成'}))});
  f.adapter.submit=async(task,q,mark)=>{mark();throw new AppError('SUBMIT_REJECTED','合成平台拒绝：GPU资源不足',{notCreated:true,race:true});};
- await f.engine.tick();assert.equal(f.task.state,'watching');assert.equal(f.store.data.notifications.filter(n=>n.event==='repeated-rejections').length,1);
- await f.due(20000);assert.equal(f.store.data.notifications.filter(n=>n.event==='repeated-rejections').length,1);
+ await f.engine.tick();assert.equal(f.task.state,'watching');assert.equal(f.store.data.notifications.length,0);
+ await f.due(3600000);assert.equal(f.task.state,'watching');assert.deepEqual(f.store.data.notifications.map(n=>n.event),['waiting']);
+ await f.due(20000);assert.equal(f.store.data.notifications.length,1);
 });
 // 点击结果不明的提交：只有用户要求、且完整实例列表没有提交前基线之外的实例时，才清除提交记录。
 test('已停止的不明提交：重新核对确认没有新增实例后清除记录，不再阻挡同型号新任务',async t=>{

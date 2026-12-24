@@ -51,7 +51,7 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
         // 合成点击结果：跳回实例列表、出现报错提示、出现弹窗，或无变化。
         if (view.afterClick === 'accept') view.url = 'https://www.autodl.com/console/instance/list';
         if (view.afterClick === 'toast') view.signals = {toasts:[view.toast || 'GPU资源不足，请稍后再试'],dialogs:[]};
-        if (view.afterClick === 'dialog') view.signals = {toasts:[],dialogs:['合成确认弹窗 确定 取消']};
+        if (view.afterClick === 'dialog') view.signals = {toasts:[],dialogs:[view.dialog || '合成确认弹窗 确定 取消']};
       }};
       throw Error(`unexpected synthetic role: ${role}`);
     },
@@ -64,6 +64,18 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
 test('最终报价变化阻断提交，不能到达点击边界', async () => {
   const s=submission();s.view.hourly=100;
   await assert.rejects(s.submit,error=>error.code==='QUOTE_CHANGED');assert.deepEqual(s.view.events,[]);
+});
+test('新租与克隆提交前候选主机已消失，跳过本轮，不等待已消失的单选框', async () => {
+  for (const mode of ['create', 'clone']) {
+    const s = submission({mode});
+    s.adapter.radioLabel = () => ({count: async () => 0, locator: () => assert.fail('不应等待消失的选项')});
+    await assert.rejects(s.submit, error => error.code === 'RESOURCE_GONE' && error.race === true);
+    assert.deepEqual(s.view.events, []);
+  }
+  const ambiguous = submission();
+  ambiguous.adapter.radioLabel = () => ({count: async () => 2});
+  await assert.rejects(ambiguous.submit, error => error.code === 'DOM_CHANGED' && !error.race);
+  assert.deepEqual(ambiguous.view.events, []);
 });
 test('GPU数量或基础镜像被修改时阻断点击', async () => {
   const count=submission();count.view.checked.set('1',false);
@@ -140,6 +152,47 @@ test('点击后平台报库存不足，两次核对实例列表都没有新实�
  await assert.rejects(s.submit,e=>e.code==='SUBMIT_REJECTED'&&e.notCreated===true&&e.race===true&&/GPU资源不足/.test(e.message));
  assert.deepEqual(s.view.events,['mark','click','list','list']);assert.equal(s.adapter.prepared,null);
 });
+test('新租与克隆提交后的明确缺卡提示仍须两次核对没有新实例才可重试', async () => {
+  for (const mode of ['create', 'clone']) for (const [kind, message] of [
+    ['toast', '该主机空闲 GPU 不足，请稍后再试'], ['dialog', '当前没有空闲显卡'], ['toast', '暂无可用 GPU'],
+  ]) {
+    const s = submission({mode});
+    s.view.afterClick = kind; s.view[kind] = message;
+    const { failure, strong } = s.adapter.signalPatterns;
+    for (const pattern of [failure, strong]) assert.match(message, new RegExp(pattern.source, pattern.flags));
+    await assert.rejects(s.submit, e => e.code === 'SUBMIT_REJECTED' && e.notCreated && e.race);
+    assert.deepEqual(s.view.events, ['mark', 'click', 'list', 'list']);
+  }
+});
+
+test('缺卡相关的条件说明、等待中的请求和出现新实例的回执都不得自动重提', async () => {
+  for (const message of ['若没有空闲显卡，是否继续？', '暂无可用 GPU，正在排队，请稍候', 'GPU不足，请求已受理，正在排队']) {
+    const s = submission(); s.view.afterClick = 'dialog'; s.view.dialog = message;
+    await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && !e.notCreated);
+    assert.deepEqual(s.view.events, ['mark', 'click']);
+  }
+  const s = submission({mode:'clone'}); s.view.afterClick = 'toast'; s.view.toast = '暂无可用 GPU';
+  s.view.instances = [{id:'synthetic-unexpected'}];
+  await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && e.noAutoBind === true && !e.notCreated);
+  assert.deepEqual(s.view.events, ['mark', 'click', 'list']);
+});
+
+test('缺卡弹窗与人工验证提示并存时不能认定创建失败', async () => {
+  const s = submission(); s.view.afterClick = 'none';
+  s.adapter.clickSignals = async () => ({dialogs:['暂无可用 GPU'], toasts:['请完成人工验证']});
+  await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && !e.notCreated);
+  assert.deepEqual(s.view.events, ['mark', 'click']);
+});
+
+test('缺卡弹窗出现时提交按钮仍在加载，保留点击记录，不推断创建失败', async () => {
+  const s = submission(); s.view.afterClick = 'dialog'; s.view.dialog = '当前没有空闲显卡';
+  s.adapter.clickOutcomeMs = 20; s.adapter.clickLoadingMs = 40;
+  const read = s.adapter.clickSignals.bind(s.adapter);
+  s.adapter.clickSignals = async () => ({...await read(), button:{disabled:true, loading:true}});
+  await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && !e.notCreated);
+  assert.deepEqual(s.view.events, ['mark', 'click']);
+});
+
 test('平台提示账户问题时同样确认未创建，但不按竞争失败继续点击',async()=>{
  const s=submission();s.view.afterClick='toast';s.view.toast='账户余额不足，请充值后再试';
  await assert.rejects(s.submit,e=>e.code==='SUBMIT_REJECTED'&&e.notCreated===true&&e.race!==true&&e.retryable===false&&/处理账户问题/.test(e.message));

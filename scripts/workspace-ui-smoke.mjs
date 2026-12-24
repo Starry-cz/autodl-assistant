@@ -271,6 +271,7 @@ try {
   await view('dashboard');
   await page.locator('#task-form [name=paidConsent]').check();
   await view('settings');
+  await page.locator('#settings-form [name=waitReminderHours]').selectOption('2');
   await page.locator('#settings-form [name=webhookEnabled]').check();
   await page.locator('#settings-form [name=webhookUrl]').fill('https://synthetic.invalid/account-a');
   await page.locator('#settings-form [name=webhookToken]').fill('synthetic-account-a-webhook');
@@ -288,12 +289,13 @@ try {
   await page.waitForFunction(() => appState.account?.identity?.displayName === '合成账号 B' && !window.workspaceSyncing);
   await view('settings');
   const displayedSettings = await page.locator('#settings-form').evaluate(form => ({
+    waitReminderHours: Number(form.elements.waitReminderHours.value),
     webhookEnabled: form.elements.webhookEnabled.checked, wechatEnabled: form.elements.wechatEnabled.checked,
     webhookUrl: form.elements.webhookUrl.value, webhookToken: form.elements.webhookToken.value,
     wechatToken: form.elements.wechatToken.value, rememberCredentials: form.elements.rememberCredentials.checked,
   }));
   // 后端换号关闭通知、清微信 Token，但保留停用的 Webhook；UI 必须完整反映当前服务端设置。
-  const expectedSettings = { webhookEnabled: false, wechatEnabled: false,
+  const expectedSettings = { waitReminderHours: 2, webhookEnabled: false, wechatEnabled: false,
     webhookUrl: '***', webhookToken: '***', wechatToken: '', rememberCredentials: false };
   assert.deepEqual(app.store.publicState().settings, expectedSettings);
   assert.deepEqual(displayedSettings, expectedSettings, '换账号后通知表单不能保留旧账号的开关或已清除凭据掩码');

@@ -110,12 +110,16 @@ export class Store {
     this.patch(task, { logs: [...task.logs.slice(-199), entry] });
   }
   enqueueNotification(task, event, message) {
-    const key = `${task.id}:${task.notifyEpoch || 0}:${event}`;
+    const at = this.clock();
+    const key = `${task.id}:${task.notifyEpoch || 0}:${event}` + (event === 'waiting' ? ':' + at : '');
     if (this.data.notifications.some(n => n.key === key)) return;
     this.data.notifications.push({ id: randomUUID(), key, taskId: task.id, event, name: task.config.name,
-      message, at: this.clock(), deliveries: {}, attempts: 0, nextAttemptAt: this.clock(), read: false });
-    // 入队失败须释放去重键，下次重试才能真正保存这条通知。
-    try { this.save(); }
+      message, at, deliveries: {}, attempts: 0, nextAttemptAt: at, read: false });
+    // 提醒和计时起点一次落盘。写入失败时 patch 会还原时间，重启也不会重复补发。
+    try {
+      if (event === 'waiting') this.patch(task, { lastWaitReminderAt: at });
+      else this.save();
+    }
     catch (error) { this.data.notifications.pop(); throw error; }
   }
   markNotificationsRead(notifications) {
@@ -138,7 +142,7 @@ export class Store {
       notificationSettingsRevision: this.data.notificationSettingsRevision ?? 0,
       tasks: tasks.map(t => ({ ...t, logs: t.logs.slice(-80) })),
       notifications: notifications.slice(-100).reverse().map(n => ({ ...n })),
-      settings: { ...this.data.settings,
+      settings: { waitReminderHours: 1, ...this.data.settings,
         webhookUrl: this.data.settings.webhookUrl ? '***' : '',
         webhookToken: this.data.settings.webhookToken ? '***' : '',
         wechatToken: this.data.settings.wechatToken ? '***' : '' },

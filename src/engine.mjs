@@ -20,6 +20,8 @@ const clickTime = op => op?.clickedAt || op?.at;
 // 已提交任务等待运行/复制完成的 30 分钟从点击算起；用户恢复任务时重新计时。
 const verifySince = t => t.verifySince || clickTime(t.operation);
 const VERIFY_TIMEOUT = 30 * 60000;
+const BOOT_WAITING_FOR_GPU = '原实例所在主机 GPU 不足，继续监测';
+const HOUR_MS = 60 * 60 * 1000;
 // AutoDL 下单页：租用多卡实例时钱包余额需大于 10 元（单位：千分之一元）。
 const MULTI_CARD_MIN_MILLI = 10001;
 // 预检结果只能代替无库存的只读结果；有候选或字段不全时仍走原页面精确核验。
@@ -154,6 +156,19 @@ export class Engine {
     const nextAt = !error && Number.isFinite(from) ? Math.max(this.clock(), from + delay) : this.clock() + delay;
     this.store.patch(t, { nextCheckAt: Number.isFinite(notAfter) ? Math.min(nextAt, notAfter) : nextAt,
       ...(!error ? { errors: 0 } : {}) });
+  }
+  // 仅在本轮仍需等卡时提醒。先安排下次检查，通知失败也不能中断监测。
+  waitForGpu(t, from) {
+    this.schedule(t, { from });
+    const hours = this.store.data.settings.waitReminderHours ?? 1, now = this.clock();
+    if (!hours || this.stopping || t.state !== 'watching' || t.operation || t.balanceLow || now >= t.deadlineAt) return;
+    // 新建和手动恢复都会重置截止时间，重启沿用原值。电脑休眠后最多发一条。
+    const startedAt = t.deadlineAt - t.config.timeoutMinutes * 60000;
+    if (now - (t.lastWaitReminderAt ?? startedAt) < hours * HOUR_MS) return;
+    const elapsed = Math.floor((now - startedAt) / HOUR_MS);
+    try {
+      this.alert(t, 'waiting', `已等待 ${elapsed} 小时，尚未抢到符合条件的 ${t.config.gpuModel} × ${t.config.gpuCount}。任务仍在监测，无需手动恢复。`);
+    } catch (error) { console.error('等待提醒保存失败：' + redact(messageOf(error))); }
   }
   // 余额预检（不付费）：按页面单卡价估算预计时长的费用下限，余额确定不够时提醒一次并跳过本次准备，继续监测；充值后自动恢复。
   // 没有发现候选时最多每5分钟查一次余额；发现候选时不额外等待，只在此前提示过不足时重新查询，以便充值后立即提交。
@@ -359,7 +374,7 @@ export class Engine {
       const short = await this.lowBalance(t, usable, host, interrupted);
       if (interrupted()) return;
       this.checkWaitDeadline(t);
-      if (!host) { this.store.patch(t, { retryStreak: 0 }); this.store.log(t, 'info', summary || '暂无同时满足型号、CUDA、容量及预算的 GPU'); this.schedule(t, { from: roundStart }); return; }
+      if (!host) { this.store.patch(t, { retryStreak: 0 }); this.store.log(t, 'info', summary || '暂无同时满足型号、CUDA、容量及预算的 GPU'); this.waitForGpu(t, roundStart); return; }
       // 记录命中的候选，之后核验失败时日志能看出失败发生在配置报价阶段。
       this.store.log(t, 'info', `${summary || '找到合格候选'}。候选：${host.region} ${host.number ? host.number + ' ' : ''}${host.gpuModel}，空闲 ${host.available}${host.total ? '/' + host.total : ''}，单卡 ¥${host.price}/时；${short ? (t.balanceLow?.kind === 'token' ? '没有连接余额 Token，未核验和提交' : '余额不足，未核验和提交，请先充值') : '开始核验配置与完整报价'}`);
       if (short) { this.schedule(t, { from: roundStart }); return; }
@@ -484,9 +499,7 @@ export class Engine {
         this.store.patch(t, { state: 'watching', lastError: null, retryStreak: 0, raceLosses: (t.raceLosses || 0) + 1, ...(cool?.record ? { hostCooldowns: cool.list } : {}) });
         this.store.log(t, 'warn', `${redact(messageOf(error))}（本轮开始后 ${((this.clock() - roundStart) / 1000).toFixed(1)} 秒）`
           + (cool?.record ? `；${cool.record.hostNumber || '该主机'}约 ${Math.round((cool.record.until - cool.record.at) / 60000)} 分钟内不再选择` : ''));
-        const recent = (t.submitRejections || []).filter(r => this.clock() - r.at < 10 * 60000);
-        if (recent.length >= 5) this.alert(t, 'repeated-rejections', '10分钟内平台已 ' + recent.length + ' 次拒绝创建，程序仍在继续监测；如非资源紧张，请到 AutoDL 检查账户或配置');
-        this.schedule(t, { from: roundStart });
+        this.waitForGpu(t, roundStart);
       } else if (t.state !== 'paused' && t.state !== 'cancelled') {
         // maxRetries 限定的页面问题：连续失败超过次数后转人工处理，不无限重试。
         const limited = error.retryable === true && Number.isInteger(error.maxRetries);
@@ -538,7 +551,7 @@ export class Engine {
       if (interrupted()) return;
       if (!t.operation) this.checkWaitDeadline(t);
       const summary = instance.running ? '原实例已进入 GPU 运行状态' : instance.starting ? '原实例正在开机，等待 GPU 运行确认'
-        : instance.gpuAvailable === true ? '原实例所在主机显示 GPU 充足' : instance.gpuAvailable === false ? '原实例所在主机暂无足够 GPU' : '原实例已关机，页面没有明确库存标记';
+        : instance.gpuAvailable === true ? '原实例所在主机显示 GPU 充足' : instance.gpuAvailable === false ? BOOT_WAITING_FOR_GPU : '原实例已关机，页面没有明确库存标记';
       this.store.patch(t, { result: instance, lastScan: { at: sampleAt ?? this.clock(), count: 1, summary, complete: true }, lastError: null });
       if (t.lastProgress !== summary) { this.store.log(t, 'info', summary); this.store.patch(t, { lastProgress: summary }); }
       if (instance.running) {
@@ -555,10 +568,10 @@ export class Engine {
       if (t.config.action === 'observe') {
         if (instance.gpuAvailable === true) {
           this.store.patch(t, { state: 'found', errors: 0, ...(bootRace(t) ? { raceWinner: 'boot' } : {}) }); this.alert(t, 'found', `原实例 ${t.config.sourceId} 显示 GPU 充足；当前为只提醒模式，尚未开机`);
-        } else this.schedule(t, { from: roundStart });
+        } else this.waitForGpu(t, roundStart);
         return;
       }
-      if (instance.gpuAvailable === false || bootRace(t) && instance.gpuAvailable !== true) { this.schedule(t, { from: roundStart }); return; }
+      if (instance.gpuAvailable === false || bootRace(t) && instance.gpuAvailable !== true) { this.waitForGpu(t, roundStart); return; }
       this.store.patch(t, { state: 'preparing', operation: { id: randomUUID(), at: this.clock(), stage: 'intent', sourceId: t.config.sourceId,
         ...(bootRace(t) ? { kind: 'boot' } : {}) }, ...(bootRace(t) ? { raceWinner: 'boot' } : {}) });
       const outcome = await adapter.boot(t, () => {
@@ -571,10 +584,18 @@ export class Engine {
       });
       if (outcome?.noStock || outcome?.rejected || outcome?.notSubmitted) {
         const message = outcome.message || '实例状态已变化，下轮重新读取';
+        const beforeConfirm = t.operation?.stage === 'intent';
+        // 本轮弹窗比列表里的“未知”或旧库存更准确，替换本轮读数，避免一次检查记成两次。
+        const empty = outcome.noStock && !interrupted() ? { ...instance, gpuAvailable: false } : null;
+        const at = this.clock();
         this.store.patch(t, { operation: null, state: stopped(t) ? t.state : outcome.rejected ? 'attention' : 'watching', lastError: outcome.rejected ? message : null,
+          ...(empty ? { result: empty, lastProgress: BOOT_WAITING_FOR_GPU,
+            lastScan: { ...t.lastScan, at, summary: BOOT_WAITING_FOR_GPU },
+            monitor: finishCheck({ ...t.monitor, samples: t.monitor.samples.slice(0, -1) }, bootSample(empty, at)) } : {}),
           ...(bootRace(t) ? { raceWinner: null, result: null, lastProgress: null, raceBootDeferred: !outcome.rejected } : {}) });
         this.store.log(t, outcome.rejected ? 'error' : 'info', message);
-        if (!stopped(t) && !outcome.rejected) this.schedule(t);
+        if (empty) this.waitForGpu(t, beforeConfirm ? roundStart : null);
+        else if (!interrupted() && !outcome.rejected) this.schedule(t, { from: roundStart });
         if (outcome.rejected) this.alert(t, 'boot-rejected', message);
         return;
       }
@@ -657,7 +678,7 @@ export class Engine {
       this.store.patch(t, { state: t.operation && !releaseIntent ? 'verifying' : 'watching', nextCheckAt: this.clock(),
         deadlineAt: this.clock() + t.config.timeoutMinutes * 60000, lastError: null, errors: 0, retryStreak: 0,
         submitRejections: carryRejections(t, this.clock()), lateInstanceIds: null, ...(t.operation ? { verifySince: this.clock() } : {}),
-        notifyEpoch: (t.notifyEpoch || 0) + 1,
+        notifyEpoch: (t.notifyEpoch || 0) + 1, lastWaitReminderAt: null,
         ...(bootRace(t) && (!t.operation || releaseIntent) ? { raceWinner: null, result: null, lastProgress: null } : {}),
         // 尚未点击的意图可释放；递增 epoch 会使正在返回的旧准备流程失效。
         ...(releaseIntent ? { operation: null, raceWinner: null, verifySince: null } : {}) });

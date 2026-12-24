@@ -3,10 +3,13 @@
 (() => {
   const form = $('#settings-form'), saveButton = $('button[type=submit]', form);
   const saveStatus = $('#notification-save-status'), reloadButton = $('#reload-notification-settings'), channels = ['webhook', 'wechat'];
-  const fields = ['webhookEnabled', 'webhookUrl', 'webhookToken', 'wechatEnabled', 'wechatToken', 'rememberCredentials'];
+  const fields = ['waitReminderHours', 'webhookEnabled', 'webhookUrl', 'webhookToken', 'wechatEnabled', 'wechatToken', 'rememberCredentials'];
   let savedSignature = null, savedSettings = {}, savedRevision = 0, busy = null, generation = 0, results = {}, conflicted = false;
-  const values = () => Object.fromEntries(fields.map(name => [name, form.elements[name].type === 'checkbox'
-    ? form.elements[name].checked : form.elements[name].value]));
+  const values = () => Object.fromEntries(fields.map(name => {
+    const field = form.elements[name];
+    if (field.type === 'checkbox') return [name, field.checked];
+    return [name, name === 'waitReminderHours' ? Number(field.value) : field.value];
+  }));
   const dirty = () => savedSignature !== null && JSON.stringify(values()) !== savedSignature;
   function status(node, message, state = 'neutral') {
     // 心跳只更新实际变化的文本，避免屏幕阅读器重复播报相同结果。
@@ -22,6 +25,7 @@
       const field = form.elements[name];
       if (field.type === 'checkbox') field.checked = name === 'rememberCredentials'
         ? settings[name] !== false && appState.credentialStorage?.available !== false : settings[name] === true;
+      else if (name === 'waitReminderHours') field.value = settings[name] ?? 1;
       else field.value = settings[name] || '';
     }
     savedSignature = JSON.stringify(values());

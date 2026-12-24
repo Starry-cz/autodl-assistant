@@ -60,6 +60,7 @@ try {
   await page.waitForFunction(() => !!window.notificationSettings);
   assert.equal(await page.locator('#settings-form button[type=submit]').isDisabled(), true);
   assert.equal(await page.locator('#settings-form [name=wechatToken]').isDisabled(), true);
+  assert.equal(await page.locator('#settings-form [name=waitReminderHours]').isDisabled(), true);
   initialState.resolve();
   await page.waitForFunction(() => document.querySelector('#connection').textContent === '已连接');
   await page.unroute(base + '/api/state');
@@ -88,6 +89,10 @@ try {
     assert.equal(await button(channel).getAttribute('type'), 'button');
     assert.equal(await status(channel).getAttribute('role'), 'status');
   }
+  const reminder = form.getByLabel('未抢到卡提醒', { exact: true });
+  assert.equal(await reminder.inputValue(), '1');
+  await reminder.selectOption('2');
+  assert.match(await page.locator('#notification-save-status').textContent(), /未保存/);
   await field('webhookEnabled').check();
   await field('webhookUrl').fill('https://isolated.example.test/notify');
   await field('webhookToken').fill(secrets.webhook);
@@ -99,6 +104,8 @@ try {
   assert.equal(report.requests.length, 0);
   pass('未保存或未启用时不能发送，填写配置不触发网络发送');
   await saveSettings();
+  assert.equal(app.store.data.settings.waitReminderHours, 2);
+  assert.equal(await reminder.inputValue(), '2');
   assert.equal(await field('wechatToken').inputValue(), '***');
   pass('保存后凭据掩码回填，两个渠道可分别测试');
 
@@ -114,6 +121,7 @@ try {
   // 心跳会依次刷新通知表单与账号模块；后者不能重新解锁尚在发送的凭据选项。
   await page.evaluate(() => refresh());
   assert.equal(await field('rememberCredentials').isDisabled(), true, '发送期间心跳不能解锁记住凭据选项');
+  assert.equal(await reminder.isDisabled(), true);
   released.resolve();
   assert.equal((await heldResponse).status(), 200);
   await page.waitForFunction(() => /成功|已接受/.test(document.querySelector('#webhook-test-status').textContent));
@@ -166,8 +174,19 @@ try {
     });
     assert.equal(response.status(), 200); return response.json();
   };
-  await remoteSave({ wechatEnabled:false });
+  await reminder.selectOption('0');
+  assert.equal(await button('webhook').isDisabled(), true);
+  await saveSettings();
+  assert.equal(app.store.data.settings.waitReminderHours, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(runtimeDir, 'state.json'), 'utf8')).settings.waitReminderHours, 0);
+  assert.equal(await reminder.inputValue(), '0');
+  assert.equal(app.store.data.settings.webhookToken, secrets.webhook);
+  assert.equal(app.store.data.settings.wechatToken, secrets.wechat);
+  pass('未抢到卡提醒默认每小时，可改为每两小时或关闭，保存后保留原渠道凭据');
+
+  await remoteSave({ wechatEnabled:false, waitReminderHours:1 });
   await page.waitForFunction(() => !document.querySelector('#settings-form [name=wechatEnabled]').checked);
+  assert.equal(await reminder.inputValue(), '1');
   assert.equal(await button('wechat').isDisabled(), true);
   assert.doesNotMatch(await status('wechat').innerText(), /synthetic rejection/);
   pass('其他窗口保存后，干净表单同步新配置并清除过期测试结果');

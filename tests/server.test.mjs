@@ -32,6 +32,20 @@ test('任务接口要求本地令牌，合法请求返回队列状态',async t=>
   const response=await f.request('/api/tasks',{provider:'autodl',gpuModel:'RTX 4090',mode:'clone',action:'execute',paidConsent:true});assert.equal(response.status,201);const {task}=await response.json();assert.equal(task.state,'queued');
   const state=await (await f.request('/api/state')).json();assert.equal(state.tasks.length,1);assert.equal(state.tasks[0].config.mode,'clone');
 });
+test('未抢到卡默认每小时提醒，支持两小时或关闭，旧表单和非法值不能覆盖选择', async t => {
+  const f = await localApp(t);
+  const save = data => f.request('/api/notifications/settings', data);
+  const state = async () => (await (await f.request('/api/state')).json()).settings;
+  assert.equal((await state()).waitReminderHours, 1);
+  for (const waitReminderHours of [2, 1, 0]) {
+    assert.equal((await save({ waitReminderHours })).status, 200);
+    assert.equal(new Store(f.dir).data.settings.waitReminderHours, waitReminderHours);
+  }
+  assert.equal((await save({ webhookEnabled: false })).status, 200);
+  for (const waitReminderHours of [-1, 3, true, null, '2', 1.5])
+    assert.equal((await save({ waitReminderHours })).status, 400);
+  assert.equal((await state()).waitReminderHours, 0);
+});
 test('工作台调度偏好默认串行，可切换并持久保存，非法或未授权请求不能更改', async t => {
   const f = await localApp(t);
   const state = async () => (await f.request('/api/state')).json();

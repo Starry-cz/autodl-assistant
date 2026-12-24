@@ -121,7 +121,11 @@ export class Notifier {
         if(settings!==this.store.data.settings)break;
         // 未连接账号或消息属于另一账号时，不从当前账号的通知渠道发送。
         if (!this.canDeliver(n)) continue;
-        if(this.store.tasks().some(t=>t.id===n.taskId && t.config.provider!=='autodl')) continue;
+        const task = this.store.tasks().find(t => t.id === n.taskId);
+        if (task && task.config.provider !== 'autodl') continue;
+        // 渠道稍后恢复时只发送当前有效的等待提醒，不补发已经结束或上一轮的旧消息。
+        if (n.event === 'waiting' && (settings.waitReminderHours === 0 || task?.state !== 'watching'
+          || task.lastWaitReminderAt !== n.at || this.clock() >= task.deadlineAt)) continue;
         n.deliveries ||= {};
         for (const channel of CHANNELS) {
           // 退出只等待当前渠道回执落盘，未发送的渠道留给下次启动，避免退出期间又发起请求。

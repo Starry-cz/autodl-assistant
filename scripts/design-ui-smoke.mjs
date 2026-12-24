@@ -25,7 +25,7 @@ const viewports = [1920, 1440, 768, 390, 320].map(width => ({
   { width: 1536, height: 864, scenario: '1920×1080 @125% 等效 CSS 视口', suffix: '1536x864' },
 ]);
 const views = ['dashboard', 'settings', 'notifications', 'ai'];
-const fields = ['rememberCredentials', 'webhookEnabled', 'webhookToken', 'webhookUrl', 'wechatEnabled', 'wechatToken'];
+const fields = ['rememberCredentials', 'waitReminderHours', 'webhookEnabled', 'webhookToken', 'webhookUrl', 'wechatEnabled', 'wechatToken'];
 const errors = [], blocked = [], posts = [], results = [], failures = [], modeTransitions = [];
 let app, browser, forbiddenCalls = 0, modelCalls = 0;
 const forbidden = async () => { forbiddenCalls++; throw Error('设计验收禁止实际平台或外部网络操作'); };
@@ -211,14 +211,15 @@ try {
   // 至少有一次真实溢出的模式切换，防止回顶断言在所有表单均未滚动时空通过。
   assert.ok(modeTransitions.some(row => row.needsScroll && row.scrolledTop > 0), '必须覆盖长表单滚动后的切模式回顶');
 
-  // 使用同一张原生表单保存两个通知渠道，核对旧接口的六个字段及布尔值未改变。
+  // 使用同一张原生表单保存等待提醒和两个通知渠道，核对字段与数据类型。
   await goView(page, 'settings');
   const form = page.locator('#settings-form'), field = name => form.locator(`[name=${name}]`);
   assert.deepEqual(await form.locator('[name]').evaluateAll(elements => elements.map(element => element.name).sort()), fields);
-  const settings = { webhookEnabled: true, webhookUrl: 'https://notify.example.test/synthetic', webhookToken: 'synthetic-webhook-token',
+  const settings = { waitReminderHours: 2, webhookEnabled: true, webhookUrl: 'https://notify.example.test/synthetic', webhookToken: 'synthetic-webhook-token',
     wechatEnabled: true, wechatToken: 'synthetic-wechat-token', rememberCredentials: false };
   for (const [name, value] of Object.entries(settings)) {
     if (typeof value === 'boolean') await field(name).setChecked(value);
+    else if (name === 'waitReminderHours') await field(name).selectOption(String(value));
     else await field(name).fill(value);
   }
   const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notifications/settings' && response.request().method() === 'POST');
@@ -348,7 +349,7 @@ try {
   fs.writeFileSync(path.join(output, 'design-report.json'), JSON.stringify(report, null, 2) + '\n');
   for (const result of results) console.log(`${result.view} ${result.width}×${result.height}：${result.textCount} 处文字，最低对比度 ${result.minContrast}，横向溢出 ${result.overflow}px；最小字号 ${JSON.stringify(result.typography.minimumSizes)}`);
   assert.deepEqual(failures, [], '页面设计验收失败，详见 output/playwright/design-report.json');
-  console.log(`设计验收通过：${views.length} 个视图 × ${viewports.length} 个视口，字号与行高、文字对比度、横向边界、通知双列与窄屏排列、六个原通知字段保存；${results.length} 张截图。缩放场景使用等效 CSS 视口；全部为合成数据，无实际平台操作。`);
+  console.log(`设计验收通过，覆盖 ${views.length} 个视图 × ${viewports.length} 个视口，检查了字号与行高、文字对比度、横向边界、通知双列与窄屏排列及 ${fields.length} 个通知字段的保存，共 ${results.length} 张截图。缩放场景使用等效 CSS 视口，全部为合成数据，无实际平台操作。`);
 } finally {
   await browser?.close();
   await app?.close();
