@@ -6,12 +6,13 @@ import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
 import { readObservatoryInPage, readAutodlObservatory } from '../src/adapters/autodl-observatory.mjs';
 
 // VM 只模拟专用网页环境，fetch 永远是内存替身；不读取任何真实 profile 或令牌。
-function pageFixture({ storage = {}, origin = 'https://www.autodl.com', response = { code: 'Success', data: {} }, status = 200, throws = false } = {}) {
+function pageFixture({ storage = {}, origin = 'https://www.autodl.com', response = { code: 'Success', data: {} }, status = 200, throws = false, switchAccount = false } = {}) {
   const calls = [], values = { token: 'synthetic-web-session-token', app_version: '{"version":"0.0.0"}', ...storage };
   const globals = { URL, AbortSignal, location: { origin }, localStorage: { getItem: key => values[key] ?? null },
     fetch: async (url, options) => {
       calls.push({ url, options: JSON.parse(JSON.stringify({ ...options, signal: undefined })) });
       if (throws) throw Error('synthetic secret that must stay in page');
+      if (switchAccount) values.token = 'synthetic-other';
       return new Response(JSON.stringify(response), { status });
     } };
   return { calls, async run(kind, params = {}) {
@@ -69,6 +70,13 @@ test('缺少网页Token、离开官网、未知接口时都不发请求，也不
   assert.deepEqual(await otherOrigin.run('wallet'), { error: 'SESSION' }); assert.equal(otherOrigin.calls.length, 0);
   const unsupported = pageFixture();
   assert.deepEqual(await unsupported.run('deleteInstance'), { error: 'SESSION' }); assert.equal(unsupported.calls.length, 0);
+});
+
+test('读取实例中途切换账号时，不接受上一个会话返回的提交基线', async () => {
+  const page = pageFixture({ switchAccount: true, response: { code: 'Success', data: { list: [], result_total: 0 } } });
+  const result = await page.run('instances');
+  assert.deepEqual(result, { error: 'CHANGED' });
+  await assert.rejects(adapterFixture(result).adapter.observatoryInstances(), { code: 'LOGIN_CHECK_REQUIRED' });
 });
 
 test('官方Success才接受，授权失败与网络错误只返回固定错误码', async () => {

@@ -47,11 +47,14 @@ export function readInstanceRowElements(rows) {
     const cell = identityColumn >= 0 ? row.querySelectorAll('td')[identityColumn] : null;
     const candidates = [...(cell?.querySelectorAll('div') || [])].filter(node => node.style.cursor === 'pointer'
       && node.childElementCount === 0 && /^[a-z0-9]{8,24}-[a-z0-9]{6,24}$/i.test(node.innerText.trim()));
-    return { text: row.innerText, instanceId: candidates.length === 1 ? candidates[0].innerText.trim() : '', identityColumn };
+    const text = row.innerText, instanceId = candidates.length === 1 ? candidates[0].innerText.trim() : '';
+    // 实例名称格也可能包含地区与配置。只在判断状态和库存时排除这格，规格核验仍读原文。
+    const statusText = instanceId && cell.innerText ? text.replace(cell.innerText, instanceId) : text;
+    return { text, statusText, instanceId, identityColumn };
   });
 }
 
-export function parseInstanceRow(text, expectedModel = '', instanceId) {
+export function parseInstanceRow(text, expectedModel = '', instanceId, statusText = text) {
   const candidates = [...new Set([...text.matchAll(/\b[a-z0-9]{8,24}-[a-z0-9]{6,24}\b/gi)].map(m => m[0]))];
   // 纯文本只在没有歧义时解析；生产页面必须传入从身份列读到的主键。
   const id = instanceId === undefined ? (candidates.length === 1 ? candidates[0] : '') : candidates.includes(instanceId) ? instanceId : '';
@@ -71,11 +74,11 @@ export function parseInstanceRow(text, expectedModel = '', instanceId) {
   // “无卡模式开机”是操作菜单文字；只有运行/开机状态旁的独立“无卡模式”才算无卡运行。
   const cardless = /(?:运行中|已开机|开机中)/.test(text) && (/(?:^|\n|\t)\s*无卡模式\s*(?=\n|\t|$)/.test(text)
     || /(?:运行中|已开机|开机中)[\s（(]*无卡模式(?!开机)/.test(text));
-  const starting = /开机中/.test(text), shutting = /关机中/.test(text);
+  const starting = /开机中/.test(statusText), shutting = /关机中/.test(statusText);
   return { id, ids, region: REGIONS.find(r => text.includes(r)) || '', gpuModel: gpu?.model || '',
     gpuCount: gpu?.count ?? null, hostNumber: text.match(/\b[\dA-Z]+机(?![一-龥])/)?.[0] || text.match(/[\dA-Z]+机(?![一-龥])/)?.[0] || '',
-    stopped: /已关机/.test(text) && !starting && !shutting, running: /(?:运行中|已开机)/.test(text) && !cardless && !shutting && !starting,
-    cardless, starting, gpuAvailable: /GPU\s*充足/.test(text) ? true : /GPU\s*不足|无空闲\s*GPU/.test(text) ? false : null,
+    stopped: /已关机/.test(statusText) && !starting && !shutting, running: /(?:运行中|已开机)/.test(statusText) && !cardless && !shutting && !starting,
+    cardless, starting, gpuAvailable: /GPU\s*充足/.test(statusText) ? true : /GPU\s*不足|无空闲\s*GPU/.test(statusText) ? false : null,
     copyFailed: /数据盘[\s\S]{0,12}(?:复制|拷贝)[\s\S]{0,8}失败/.test(text),
     // 复制中优先：同一行既有“复制中”又有“复制完成后才能写入”之类的提示时，不算完成。
     copyComplete: !copying && /数据盘\s*(?:复制|拷贝)\s*(?:已)?(?:成功|完成)(?![后前时])/.test(text),

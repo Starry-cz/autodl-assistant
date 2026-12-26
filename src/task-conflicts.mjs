@@ -31,7 +31,7 @@ export function conflictError(task) {
     gpuModel: task.config.gpuModel, cuda: task.config.cuda, regions: task.config.regions,
     ...(task.config.mode === 'create' ? {experimentSlot: task.config.experimentSlot ?? 1} : {}),
     lastError: task.lastError || null, hasOperation: !!task.operation,
-    replaceable: canReplaceTask(task),
+    replaceable: canReplaceTask(task), ...(task.removedAt != null ? { removed: true } : {}),
   };
   const message = conflict.hasOperation ? '旧任务已有提交记录，请先核对目标实例，避免重复租用'
     : conflict.replaceable ? '已有未提交的旧任务，可查看原因或停止旧任务并按当前配置重建'

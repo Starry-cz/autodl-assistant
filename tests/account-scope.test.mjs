@@ -130,15 +130,18 @@ function clickFixture(mode, guard) {
   const mark = () => events.push('mark'), paidClick = async () => events.push('paid-click');
   if (mode === 'boot') {
     const source = { id: 'source-instance', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, stopped: true, cardless: false, starting: false };
-    const button = click => ({ count: async () => 1, isEnabled: async () => true, click });
+    const button = click => ({ count: async () => 1, isEnabled: async () => true, click,
+      elementHandles() { return [this]; }, isVisible: async () => true, dispose: async () => {} });
     const row = { getByRole: () => button(async () => events.push('open-confirm')) };
-    const dialog = { filter() { return this; }, waitFor: async () => {}, count: async () => 1, getByRole: () => button(paidClick) };
+    const dialog = { filter() { return this; }, waitFor: async () => {}, count: async () => Number(events.includes('open-confirm')), getByRole: () => button(paidClick) };
     adapter.findInstanceRow = async () => ({ row, info: source }); adapter.readInstanceRow = async () => ({ ...source, starting: true });
     adapter.page = { locator: () => dialog }; adapter.clickSignals = async () => ({ toasts: [], dialogs: [] });
     return { events, run: () => adapter.boot(t, mark) };
   }
   const quote = { hourly: 1, storageDaily: 0 };
-  adapter.verifyPreparedForm = async () => quote; adapter.submitButton = async () => ({ click: paidClick });
+  Object.assign(t.config, { action: 'execute', paidConsent: true });
+  adapter.prepared = { taskId: t.id, quote };
+  adapter.verifyPreparedForm = async () => ({ click: paidClick });
   adapter.page = { url: () => 'https://www.autodl.com/create' }; adapter.clickOutcome = async () => ({ kind: 'accepted' });
   adapter.scanInstances = async () => [];
   return { events, run: () => adapter.submit(t, quote, mark) };

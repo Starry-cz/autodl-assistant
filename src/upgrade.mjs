@@ -66,8 +66,9 @@ export async function prepareWebUpgrade({ release, runtimeDir, projectRoot, inst
 }
 
 export function assertUpgradeTasksReady(tasks, busy = false) {
+  // 已移出队列的回执只用于去重，保持停止且随本机数据保留。正在执行的操作仍由 busy 保护。
   const pending = tasks.some(task => ['preparing', 'submitting', 'verifying', 'reconciling'].includes(task.state)
-    || task.operation && !['completed', 'expired'].includes(task.state));
+    || task.operation && !['completed', 'expired'].includes(task.state) && !(task.state === 'cancelled' && task.removedAt != null));
   if (pending) throw new AppError('UPDATE_TASK_PENDING', '存在提交或结果核对中的任务，请处理完成后再更新；不会中断或重复提交。', { status: 409 });
   if (busy) throw new AppError('BUSY', '当前正在读取页面，请稍后再更新。', { status: 409 });
 }

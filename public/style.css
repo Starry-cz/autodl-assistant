@@ -275,7 +275,7 @@ textarea { resize: vertical; line-height: 1.65; }
 .queue-panel .tasks { min-height: 0; }
 .queue-panel .tasks:has(> .empty) { display: flex; flex: 1; align-items: center; justify-content: center; }
 .queue-panel.collapsed { min-height: 0; }
-.queue-panel.collapsed .tasks { display: none; }
+.queue-panel.collapsed .tasks, .queue-panel.collapsed #removed-submissions { display: none; }
 .queue-panel.collapsed .panel-heading { margin-bottom: 0; }
 .queue-tools { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex: none; }
 .scheduler-settings { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; row-gap: 5px; margin-bottom: 16px; padding-block: 8px; border-block: 1px solid var(--line); }
@@ -315,6 +315,13 @@ textarea { resize: vertical; line-height: 1.65; }
 .task-bottom { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .task-bottom small { color: var(--muted); font-size: var(--font-meta); line-height: 1.65; }
 .task-buttons { display: flex; flex-wrap: wrap; gap: 3px; margin-left: auto; }
+.task-buttons [data-command="delete"] { color: var(--danger); }
+.task-buttons [data-command="delete"]:hover { background: #fff4f5; }
+#removed-submissions { margin: 18px 0 0; border-top: 1px solid var(--line); padding-top: 8px; }
+#removed-list > div { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+#removed-list span, #detail-command-error { overflow-wrap: anywhere; }
+#removed-list button { margin-left: auto; }
+#detail-command-error { margin-bottom: 12px; font-size: var(--font-small); }
 .account-card { padding: 24px; }
 .account-card p { overflow-wrap: anywhere; }
 .account-card .panel-heading > button { flex: none; }

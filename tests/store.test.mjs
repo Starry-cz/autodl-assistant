@@ -4,6 +4,51 @@ import fs from 'node:fs';
 import { Store } from '../src/store.mjs';
 import { fixture } from './helpers.mjs';
 
+test('删除失败不丢失提交和通知，活动中的任务留在本机暂停', t => {
+  const f = fixture(t);
+  f.store.enqueueNotification(f.task, 'waiting', '等待库存');
+  const original = fs.readFileSync(f.store.file, 'utf8');
+  t.mock.method(f.store, 'save', () => { throw Error('模拟磁盘故障'); });
+  assert.throws(() => f.store.remove(f.task), /未能删除.*暂停/);
+  assert.equal(f.store.get(f.task.id).state, 'paused');
+  assert.equal(f.store.data.notifications.length, 1);
+  assert.equal(fs.readFileSync(f.store.file, 'utf8'), original);
+});
+
+test('删除完成任务后仍排除已绑定的实例，删除重建保留同账号近期拒绝基线', t => {
+  const f = fixture(t), config = f.task.config;
+  const rejection = { operationId:'old-attempt', at:f.clock(), baselineIds:['initial'] };
+  f.store.patch(f.task, { state:'completed', ownerId:'A', submitRejections:[rejection],
+    operation:{ stage:'accepted', receipt:{ instanceId:'synthetic-existing' } } });
+  f.store.remove(f.task);
+  assert.deepEqual(new Store(f.dir).tasks(), []);
+  const create = ownerId => f.store.create(config, { ownerId });
+  const a = create('A'), b = create('B');
+  assert.ok(f.engine.claimedIds(a).has('synthetic-existing'));
+  assert.ok(!f.engine.claimedIds(b).has('synthetic-existing'));
+  assert.deepEqual(a.submitRejections, [rejection]);
+  assert.equal(b.submitRejections, undefined);
+  f.advance(30 * 60000);
+  assert.equal(create('A').submitRejections, undefined);
+});
+
+test('短暂文件占用只重试替换，同一条记录只写一次，长期失败仍回滚', t => {
+  const f = fixture(t), rename = fs.renameSync;
+  let count = 0, blocked = 2;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === f.store.file && ++count <= blocked) throw Object.assign(Error('busy'), { code: 'EPERM' });
+    return rename(from, to);
+  });
+  f.store.patch(f.task, { attempts: 1 }, { level: 'info', message: '本轮检查' });
+  assert.equal(count, 3);
+  const loaded = new Store(f.dir).get(f.task.id);
+  assert.equal(loaded.attempts, 1);
+  assert.equal(loaded.logs.filter(item => item.message === '本轮检查').length, 1);
+  count = 0; blocked = Infinity;
+  assert.throws(() => f.store.patch(f.task, { attempts: 2 }), { code: 'EPERM' });
+  assert.equal(count, 4); assert.equal(f.task.attempts, 1);
+});
+
 test('状态落盘后可读取任务、日志、提交记录和去重通知',t=>{
   const f=fixture(t);f.store.patch(f.task,{state:'submitting',operation:{stage:'click_started',at:f.clock()}});
   f.store.enqueueNotification(f.task,'attention','隔离合成通知');f.store.enqueueNotification(f.task,'attention','重复合成通知');

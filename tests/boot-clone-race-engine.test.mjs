@@ -133,6 +133,94 @@ test('克隆明确拒绝且确认未创建后可重新竞争，下一轮原机�
   assert.equal(f.task.operation.kind, 'boot'); assert.equal(f.calls.bootClicks, 1); assert.equal(f.calls.cloneClicks, 1);
 });
 
+test('GPU 库存变更遇到短暂断网，重启后二次查空，仍可竞争原机或同一台重新放卡的主机', async t => {
+  const f = raceFixture(t);
+  const browser = new AutoDLBrowserAdapter('isolated-unused-profile');
+  browser.rejectRecheckMs = 0;
+  const submit = f.adapter.submit;
+  let reads = 0;
+  browser.instances = async () => {
+    if (!reads++) throw new AppError('LIST_NETWORK', '读取中断', { retryable: true });
+    return [];
+  };
+  f.adapter.submit = async (task, quote, mark) => {
+    mark(); f.calls.cloneClicks++;
+    await browser.confirmNotCreated(task, quote, 'GPU库存发生变更，请刷新后重新选择');
+  };
+  f.adapter.reconcile = task => browser.reconcile(task);
+  await f.engine.tick();
+  assert.equal(f.task.operation.stockChanged, true);
+  assert.equal(f.task.state, 'verifying');
+  assert.equal(f.task.operation.noAutoBind, true);
+  assert.equal(f.task.nextCheckAt - f.clock(), 30000);
+  const recovered = restart(t, f);
+  await recovered.engine.tick();
+  assert.equal(reads, 3); assert.equal(f.calls.cloneClicks, 1);
+  assert.equal(recovered.task.operation, null); assert.equal(recovered.task.raceWinner, null);
+  assert.equal(recovered.task.state, 'watching'); assert.equal(recovered.task.submitRejections.length, 1);
+  assert.equal(recovered.store.data.notifications.length, 0);
+  f.adapter.submit = submit;
+  f.advance(25000); await recovered.engine.tick();
+  assert.equal(f.calls.cloneClicks, 2); assert.equal(f.calls.inspections, 2);
+  assert.equal(recovered.task.operation.stage, 'accepted');
+});
+
+test('核对库存拒绝过程中出现新实例，不再凭后续空列表自动重试', async t => {
+  const f = raceFixture(t), browser = new AutoDLBrowserAdapter('isolated-unused-profile');
+  browser.rejectRecheckMs = 0;
+  f.adapter.submit = async (_task, _quote, mark) => {
+    mark(); f.calls.cloneClicks++;
+    throw new AppError('LIST_NETWORK', '断网', { noAutoBind: true, stockChanged: true });
+  };
+  browser.instances = async () => [{ id: 'synthetic-unexpected' }];
+  f.adapter.reconcile = task => browser.reconcile(task);
+  await f.engine.tick(); await f.due(30000);
+  assert.equal(f.task.state, 'reconciling'); assert.equal(f.task.operation.stockChanged, false);
+  browser.instances = async () => [];
+  f.engine.control(f.task, 'resume'); await f.due(130000);
+  assert.equal(f.task.state, 'verifying'); assert.equal(f.calls.cloneClicks, 1);
+  assert.equal(f.calls.bootClicks, 0); assert.ok(f.task.operation);
+});
+
+test('组合任务自动等待迟到的唯一克隆，暂停后能继续只读核对，无需填写目标 ID', async t => {
+  const f = raceFixture(t), browser = new AutoDLBrowserAdapter('isolated-unused-profile');
+  browser.rejectRecheckMs = 0;
+  f.adapter.submit = async (_task, _quote, mark) => {
+    mark(); f.calls.cloneClicks++;
+    throw new AppError('SUBMIT_UNCLEAR', '合成响应丢失');
+  };
+  f.adapter.reconcile = task => browser.reconcile(task);
+  await f.engine.tick();
+  // 模拟平台 2 分钟后仍未返回，且原机此时已经有卡。
+  f.task.operation.clickedAt = Date.now() - 125000;
+  f.adapter.current = original({ gpuAvailable: true });
+  browser.instances = async () => [];
+  await f.due(120000);
+  assert.equal(f.task.state, 'verifying'); assert.equal(f.task.nextCheckAt - f.clock(), 30000);
+  assert.equal(f.store.data.notifications.length, 0);
+  f.engine.control(f.task, 'pause'); await f.due(30000); assert.equal(f.task.state, 'paused');
+  f.engine.control(f.task, 'resume'); await f.engine.tick();
+  assert.equal(f.task.state, 'verifying');
+  browser.instances = async () => [{ ...original({ id: 'synthetic-late', running: true, stopped: false }),
+    hostNumber: f.task.operation.quote.host.number, copyComplete: true }];
+  await f.due(30000);
+  assert.equal(f.task.state, 'completed'); assert.equal(f.task.operation.receipt.instanceId, 'synthetic-late');
+  assert.equal(f.calls.cloneClicks, 1); assert.equal(f.calls.bootClicks, 0);
+});
+
+test('人工选择继续自动核对后，库存拒绝查空不能转回付费监测', async t => {
+  const f = raceFixture(t), browser = new AutoDLBrowserAdapter('isolated-unused-profile');
+  browser.rejectRecheckMs = 0;
+  browser.instances = async () => [];
+  f.adapter.reconcile = task => browser.reconcile(task);
+  f.store.patch(f.task, { state: 'paused', raceWinner: 'clone', operation: { id: 'pending',
+    kind: 'clone', stage: 'click_started', stockChanged: true, noAutoBind: true, at: f.clock(), baselineIds: ['synthetic-source'] } });
+  f.engine.control(f.task, 'resume');
+  await f.engine.tick(); await f.due();
+  assert.equal(f.task.operation, null); assert.equal(f.task.state, 'paused');
+  assert.equal(f.calls.inspections + f.calls.cloneClicks + f.calls.bootClicks, 0);
+});
+
 test('克隆确认前失败不锁死选择，下一轮可开原机', async t => {
   const f = raceFixture(t);
   f.adapter.submit = async () => { throw new AppError('RESOURCE_GONE', '合成候选在点击前消失', { race: true }); };

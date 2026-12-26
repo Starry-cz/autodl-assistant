@@ -28,6 +28,7 @@ export async function readObservatoryInPage({ kind, params }) {
     if (response.status === 401 || response.status === 403) return { error: 'AUTH' };
     if (!response.ok) return { error: response.status === 429 || response.status >= 500 ? 'TRANSIENT' : 'API' };
     const result = await response.json();
+    if (kind === 'instances' && localStorage.getItem('token') !== token) return { error: 'CHANGED' };
     if (result?.code === 'AuthorizeFailed') return { error: 'AUTH' };
     if (result?.code !== 'Success') return { error: 'API' };
     const data = result.data;
@@ -66,6 +67,7 @@ export async function readAutodlObservatory(adapter, kind, params = {}) {
     adapter.setSession('expired', { checked: true });
     throw new AppError('OBSERVATORY_AUTH', 'AutoDL 网页登录已失效，请重新登录并检查状态', { status: 409 });
   }
+  if (result?.error === 'CHANGED') throw new AppError('LOGIN_CHECK_REQUIRED', '读取实例期间账号已切换，请重新核验连接', { status: 409 });
   if (result?.error || !result?.data)
     throw new AppError('OBSERVATORY_UNAVAILABLE', 'AutoDL 只读接口暂不可用或返回格式已变化，请稍后刷新', {
       status: 503, retryable: ['NETWORK', 'TRANSIENT'].includes(result?.error),

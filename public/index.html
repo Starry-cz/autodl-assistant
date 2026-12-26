@@ -139,7 +139,7 @@
             <p id="task-footnote" class="form-footnote">成功后自动结束监测。</p>
           </div></form>
     </section>
-    <div class="task-column"><section class="panel queue-panel" id="queue-panel"><div class="panel-heading"><div><h2>任务队列 <span id="task-count" class="count">0</span></h2><p id="queue-summary" hidden></p></div><div class="queue-tools"><span class="live-indicator"><i class="online-dot"></i>自动刷新</span><button id="toggle-queue" type="button" class="text-button" aria-controls="tasks" aria-expanded="true">收起</button></div></div>
+    <div class="task-column"><section class="panel queue-panel" id="queue-panel"><div class="panel-heading"><div><h2>任务队列 <span id="task-count" class="count">0</span></h2><p id="queue-summary" hidden></p></div><div class="queue-tools"><span class="live-indicator"><i class="online-dot"></i>自动刷新</span><button id="toggle-queue" type="button" class="text-button" aria-controls="tasks removed-submissions" aria-expanded="true">收起</button></div></div>
       <div class="scheduler-settings">
         <span class="scheduler-field"><label for="scheduler-mode">任务调度</label>
         <select id="scheduler-mode" aria-describedby="scheduler-status" title="切换仅影响后续调度，进行中的操作继续完成。独立任务可能分别计费。" disabled><option value="" hidden>暂不可用</option><option value="serial">串行</option><option value="parallel">并行</option></select></span>
@@ -147,7 +147,13 @@
         <select id="scheduler-limit" aria-describedby="scheduler-status" disabled><option value="2">2 项任务</option><option value="3">3 项任务</option></select></span>
         <span id="scheduler-status" role="status">正在读取…</span>
       </div>
-      <div id="tasks" class="tasks"></div></section></div>
+      <div id="tasks" class="tasks"></div>
+      <details id="removed-submissions" class="inline-disclosure" hidden>
+        <summary>已删除任务的待核对记录 <span class="count" id="removed-count"></span></summary>
+        <p>为避免重复计费，本机保留了这些尚未确认结果的提交。找回后任务保持暂停。</p>
+        <div id="removed-list"></div>
+      </details>
+    </section></div>
   </div>
 </section>
 <!-- 登录操作集中在账号页，原有登录与状态元素 ID 保持不变。 -->
@@ -366,7 +372,7 @@
   <!-- 信息提示放在顶层，避免被表单或图表的滚动容器截断。 -->
   <div id="ui-help-tooltip" class="info-tooltip" role="tooltip" hidden></div>
   <div id="toast" role="status" aria-live="polite" class="toast hidden"></div>
-  <dialog id="task-dialog" aria-labelledby="detail-title"><div class="dialog-top"><h2 id="detail-title">任务详情</h2><button id="close-dialog" class="icon-button" aria-label="关闭详情">×</button></div><div id="detail-content"></div></dialog>
+  <dialog id="task-dialog" aria-labelledby="detail-title"><div class="dialog-top"><h2 id="detail-title">任务详情</h2><button id="close-dialog" class="icon-button" aria-label="关闭详情">×</button></div><div id="detail-command-error" class="error" role="alert" hidden></div><div id="detail-content"></div></dialog>
   <dialog id="task-conflict-dialog" aria-labelledby="conflict-title">
     <div class="dialog-top"><h2 id="conflict-title">已有相同资源的任务</h2></div>
 

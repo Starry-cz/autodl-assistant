@@ -12,6 +12,7 @@ import { normalizeConfig } from '../src/config.mjs';
 import { Store } from '../src/store.mjs';
 import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from './fixtures/gpu-catalog.mjs';
+import { gate } from './helpers.mjs';
 async function localApp(t, aiOptions = {}, options = {}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-http-isolated-'));
   // 真实账号适配器也是内存合成会话，不能连接平台或产生费用。
@@ -69,6 +70,124 @@ test('工作台调度偏好默认串行，可切换并持久保存，非法或�
 test('HTTP暂停恢复停止不接触云端实例',async t=>{
   const f=await localApp(t),{task}=await (await f.request('/api/tasks',{provider:'autodl',gpuModel:'RTX 4090'})).json();
   for(const [action,state] of [['pause','paused'],['resume','watching'],['cancel','cancelled']]){const response=await f.request(`/api/tasks/${task.id}/${action}`,{});assert.equal(response.status,200);assert.equal((await response.json()).task.state,state);}
+});
+test('HTTP 删除指定任务及消息，保留其他任务，已删记录不能恢复执行', async t => {
+  const f = await localApp(t), { store } = f.app;
+  const config = normalizeConfig(configInput()), other = store.create(config);
+  store.enqueueNotification(other, 'found', '保留其他消息');
+  for (const state of ['queued','watching','paused','attention','expired','found','cancelled','completed']) {
+    const task = store.create(config), path = '/api/tasks/' + task.id;
+    store.patch(task, { state });
+    store.enqueueNotification(task, 'attention', '随任务删除');
+    assert.equal((await f.request(path + '/delete', {})).status, 400);
+    assert.equal(store.get(task.id).state, state);
+    const result = await f.request(path + '/delete', { confirmed:true });
+    assert.deepEqual(await result.json(), { ok:true, retained:false });
+    assert.equal((await f.request(path + '/resume', {})).status, 404);
+    assert.equal((await f.request(path + '/restore', {})).status, 404);
+  }
+  const saved = new Store(f.dir);
+  assert.deepEqual(saved.tasks().map(t => t.id), [other.id]);
+  assert.deepEqual(saved.data.notifications.map(n => n.taskId), [other.id]);
+});
+test('监测或核对配置期间删除，迟到的有卡结果不能进入付费提交', async t => {
+  const f = await localApp(t), { store, engine, adapters:{autodl} } = f.app;
+  let clicks = 0;
+  autodl.submit = async () => { clicks++; };
+  for (const phase of ['probe','prepare']) {
+    const task = store.create(normalizeConfig(configInput({ action:'execute', paidConsent:true })));
+    const entered = gate(), release = gate(), original = autodl[phase].bind(autodl);
+    autodl[phase] = async (...args) => { entered.resolve(); await release.promise; return original(...args); };
+    const run = engine.tick();
+    try {
+      await entered.promise;
+      assert.equal((await f.request('/api/tasks/'+task.id+'/delete', { confirmed:true })).status, 200);
+    } finally { release.resolve(); await run; }
+    autodl[phase] = original;
+    assert.equal(clicks, 0);
+    assert.deepEqual(new Store(f.dir).tasks(), []);
+    assert.deepEqual(store.data.notifications, []);
+  }
+});
+test('原机确认框已弹出但尚未确认时删除，立即阻止下一步确认开机', async t => {
+  const f = await localApp(t, {}, { imageBusyWaitMs:0 }), { store, engine, adapters:{autodl} } = f.app;
+  const task = store.create(normalizeConfig(configInput({ mode:'boot', action:'execute', paidConsent:true })));
+  autodl.inspectBoot = async () => ({ id:task.config.sourceId, region:task.config.regions[0], stopped:true,
+    gpuModel:task.config.gpuModel, gpuCount:task.config.gpuCount, gpuAvailable:true });
+  const entered = gate(), release = gate();
+  let clicked = false;
+  autodl.boot = async (task, mark) => { entered.resolve(); await release.promise; mark(); clicked = true; return {}; };
+  const checking = engine.tick();
+  try {
+    await entered.promise;
+    assert.equal(task.operation.stage, 'intent');
+    assert.equal((await f.request('/api/tasks/'+task.id+'/delete', { confirmed:true })).status, 200);
+  } finally { release.resolve(); await checking; }
+  assert.equal(clicked, false);
+  assert.deepEqual(new Store(f.dir).tasks(), []);
+});
+test('提交中拒绝删除，结果未明的记录移出队列且跨重启去重，找回只恢复为暂停', async t => {
+  const f = await localApp(t), { store, engine } = f.app;
+  const input = { mode:'clone', raceBoot:true, action:'execute', paidConsent:true, pricePolicy:'official',
+    gpuModel:'RTX 4090', sourceId:'synthetic-source' };
+  const task = store.create(normalizeConfig(input)), route = '/api/tasks/'+task.id;
+  const operation = { id:'one', kind:'clone', stage:'click_started', at:Date.now(), baselineIds:['synthetic-source'] };
+  store.patch(task, { state:'submitting', operation });
+  assert.equal((await f.request(route+'/delete', { confirmed:true })).status, 409);
+  store.patch(task, { state:'cancelled' });
+  assert.deepEqual(await (await f.request(route+'/delete', { confirmed:true })).json(), { ok:true, retained:true });
+  const state = await (await f.request('/api/state')).json();
+  assert.deepEqual(state.tasks, []);
+  assert.deepEqual(state.removedSubmissions, [{ id:task.id, name:task.config.name, mode:'clone' }]);
+  assert.deepEqual(new Store(f.dir).get(task.id, { removed:true }).operation, operation);
+  assert.equal((await f.request(route+'/logs')).status, 404);
+  assert.equal((await f.request(route+'/resume', {})).status, 404);
+  const duplicate = await f.request('/api/tasks', { mode:'boot', action:'execute', paidConsent:true });
+  const error = await duplicate.json();
+  assert.equal(duplicate.status, 409, JSON.stringify(error));
+  assert.equal(error.conflict.removed, true);
+  assert.equal(error.conflict.replaceable, false);
+  assert.equal(engine.pendingOverlap({ id:'other', config:task.config }).id, task.id);
+  const restored = await (await f.request(route+'/restore', {})).json();
+  assert.equal(restored.task.state, 'paused');
+  assert.deepEqual(restored.task.operation, operation);
+  await engine.tick();
+  assert.equal(store.get(task.id).state, 'paused');
+  assert.deepEqual(store.publicState().removedSubmissions, []);
+});
+for (const [command, method] of [['attach','attach'], ['recheck','recheckSubmission']]) {
+  test(command + ' 正在核对付费记录时，删除不能抢先清掉回执', async t => {
+    const f = await localApp(t, {}, { imageBusyWaitMs:0 });
+    const { store, adapters:{autodl} } = f.app;
+    const task = store.create(normalizeConfig(configInput())), route = '/api/tasks/'+task.id;
+    store.patch(task, { state:'cancelled', operation:{ id:'one', stage:'click_started', at:Date.now()-180000, baselineIds:[] } });
+    const entered = gate(), release = gate(), original = autodl[method].bind(autodl);
+    autodl[method] = async (...args) => { entered.resolve(); await release.promise; return original(...args); };
+    const action = f.request(route+'/'+command, { confirmed:true, instanceId:'synthetic-target' });
+    try {
+      await entered.promise;
+      assert.equal((await f.request(route+'/delete', { confirmed:true })).status, 409);
+      assert.equal(store.get(task.id).operation.stage, 'click_started');
+    } finally { release.resolve(); }
+    assert.equal((await action).status, 200);
+    if (command === 'attach') assert.equal(store.get(task.id).operation.receipt.instanceId, 'synthetic-target');
+    else assert.equal(store.get(task.id).operation, null);
+  });
+}
+test('删除通知发送中的任务，回执不恢复已删消息也不再向其他渠道发送', async t => {
+  const f = await localApp(t), { store, engine:{notifier} } = f.app;
+  const task = store.create(normalizeConfig(configInput())), channels = [];
+  store.data.settings = { webhookEnabled:true, wechatEnabled:true };
+  store.enqueueNotification(task, 'found', '测试回执');
+  const entered = gate(), release = gate();
+  notifier.send = async channel => { channels.push(channel); entered.resolve(); await release.promise; };
+  const sending = notifier.flush();
+  try {
+    await entered.promise;
+    assert.equal((await f.request('/api/tasks/'+task.id+'/delete', { confirmed:true })).status, 200);
+  } finally { release.resolve(); await sending; }
+  assert.deepEqual(channels, ['webhook']);
+  assert.deepEqual(new Store(f.dir).data.notifications, []);
 });
 test('同一配置的三个实验各自授权、各租一台：重复编号拒绝，三个不同的合成实例正常完成', async t => {
   const f = await localApp(t);

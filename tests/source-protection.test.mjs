@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 // 新建和克隆继续保持原实例只读；独立 boot 方法允许经过确认的原实例开机。
 const source = fs.readFileSync(new URL('../src/adapters/autodl.mjs', import.meta.url), 'utf8');
-const bootStart = source.indexOf('  async boot(t, mark) {'), bootEnd = source.indexOf('  async findInstanceRow(', bootStart);
+const bootStart = source.indexOf('  async boot(t, mark, inspection) {'), bootEnd = source.indexOf('  async findInstanceRow(', bootStart);
 const bootSource = source.slice(bootStart, bootEnd);
 const creationSource = source.slice(0, bootStart) + source.slice(bootEnd);
 const ALLOWED = new Map([
@@ -45,6 +45,8 @@ test('克隆流程的点击只允许“更多”“克隆实例”“继续”�
 test('原实例开机限定目标行和确认标题，落盘后才点击确定', () => {
   assert.ok(bootStart >= 0 && bootEnd > bootStart);
   assert.match(bootSource, /findInstanceRow\(t.config.sourceId, t.config.gpuModel\)/);
+  assert.match(bootSource, /readInstanceRow\(row, t.config.gpuModel\)/);
+  assert.ok(bootSource.indexOf('validateBootSource(t.config, info)') < bootSource.indexOf('await start.click()'));
   assert.match(bootSource, /validateBootSource\(t.config, info\)/);
   assert.match(bootSource, /row.getByRole\('button', \{ name: '开机', exact: true \}\)/);
   assert.match(bootSource, /filter\(\{ hasText: '确认开机吗？' \}\)/);

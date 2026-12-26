@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../src/store.mjs';
+import { assertUpgradeTasksReady } from '../src/upgrade.mjs';
 import { createApplication } from '../src/server.mjs';
 import { normalizeAccountIdentity } from '../src/account-scope.mjs';
 import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
@@ -15,6 +16,14 @@ import { gate } from './helpers.mjs';
 
 const owner = id => normalizeAccountIdentity({ accountId: id, kind: 'main', displayName: '升级隔离账号' });
 const A = owner('upgrade-synthetic-A'), B = owner('upgrade-synthetic-B');
+
+test('移出队列的停止记录不永久挡住更新，执行中、未移除或浏览器正忙仍禁止更新', () => {
+  const archived = { state: 'cancelled', removedAt: Date.now(), operation: { stage: 'click_started' } };
+  assert.doesNotThrow(() => assertUpgradeTasksReady([archived]));
+  assert.throws(() => assertUpgradeTasksReady([archived], true), { code: 'BUSY' });
+  assert.throws(() => assertUpgradeTasksReady([{ ...archived, removedAt: null }]), { code: 'UPDATE_TASK_PENDING' });
+  assert.throws(() => assertUpgradeTasksReady([{ ...archived, state: 'submitting' }]), { code: 'UPDATE_TASK_PENDING' });
+});
 
 // 仅使用临时状态与合成会话，任何付费或交互登录调用都使验收失败。
 async function setup(t, { restoredOwner = A, sessionState = 'ready', blocked = false, startEngine = true } = {}) {

@@ -29,6 +29,8 @@ const createPage = '<!doctype html><meta charset="utf-8"><body><div id="old" cla
   + 'if(mode==="accept")setTimeout(()=>{location.href="/console/instance/list";},100);'
   + 'if(mode==="toast")add("el-message el-message--error","<p class=\\"el-message__content\\">GPU资源不足，请稍后再试</p>");'
   + 'if(mode==="notify"||mode==="stale-repeat")add("el-notification right",notify);'
+  + 'if(mode==="stock-changed")add("el-notification right",notify.replace("该主机已租满，请更换主机重新创建实例","GPU库存发生变更，请刷新后重新选择"));'
+  + 'if(mode==="stock-conflict"){add("el-message el-message--error","GPU库存发生变更，请刷新后重新选择");setTimeout(()=>add("el-message el-message--success","创建成功"),100);}'
   + 'if(mode==="info")setTimeout(()=>{const n=document.createElement("div");n.className="el-notification right";n.innerHTML="<div class=\\"el-notification__group\\"><h2 class=\\"el-notification__title\\">提示</h2><div class=\\"el-notification__content\\"><p>实例创建中</p></div></div>";document.body.append(n);setTimeout(()=>{location.href="/console/instance/list";},150);},50);'
   + 'if(mode==="dialog")add("el-message-box__wrapper","<div class=\\"el-message-box\\"><span>提示</span><p>是否继续？</p><button>确定</button></div>");'
   // 不是 Element 组件的浮层提示（自定义类名、fixed 定位），只靠新加入的元素和明确失败文字识别。
@@ -74,7 +76,7 @@ try {
 
   // 点击结果：跳回实例列表、新出现报错、AutoDL“已租满”通知、新弹窗、点击前已存在的旧报错、同一句通知再次弹出、中性提示后跳转。
   const outcomes = {};
-  for (const mode of ['accept', 'toast', 'notify', 'dialog', 'stale', 'stale-repeat', 'info', 'custom', 'formerror', 'loading']) {
+  for (const mode of ['accept', 'toast', 'notify', 'stock-changed', 'stock-conflict', 'dialog', 'stale', 'stale-repeat', 'info', 'custom', 'formerror', 'loading']) {
     await main.goto('https://www.autodl.com/create?mode=' + mode);
     const formUrl = main.url();
     await adapter.markClickSignals();
@@ -84,6 +86,8 @@ try {
   assert.deepEqual(outcomes.accept, { kind: 'accepted' });
   assert.deepEqual(outcomes.toast, { kind: 'rejected', message: 'GPU资源不足，请稍后再试' });
   assert.deepEqual(outcomes.notify, { kind: 'rejected', message: '该主机已租满，请更换主机重新创建实例' });
+  assert.deepEqual(outcomes['stock-changed'], { kind: 'rejected', message: 'GPU库存发生变更，请刷新后重新选择' });
+  assert.equal(outcomes['stock-conflict'].kind, 'unknown');
   assert.equal(outcomes.dialog.kind, 'dialog'); assert.match(outcomes.dialog.message, /是否继续/);
   assert.equal(outcomes.stale.kind, 'unknown'); assert.equal(outcomes.stale.busy, false); assert.deepEqual(outcomes.stale.others, []);
   assert.deepEqual(outcomes['stale-repeat'], { kind: 'rejected', message: '该主机已租满，请更换主机重新创建实例' });
@@ -99,6 +103,6 @@ try {
   await main.goto('https://www.autodl.com/create?mode=accept');
   assert.equal(await (await adapter.submitButton()).count(), 1);
   assert.deepEqual(blocked, []); assert.deepEqual(errors, []);
-  console.log('提交页面回归通过：并行实例基线标签页翻页读取、登录失效写回会话、标签页关闭；点击后跳回列表/新报错/AutoDL“已租满”无图标通知/新弹窗/点击前旧报错/同一句通知再次弹出/中性提示后跳转/非 Element 浮层提示/表单校验错误/按钮仍在加载十种结果判断；创建按钮缺失时列出可见按钮。全部为本地夹具，域名解析已禁用，无真实请求。');
+  console.log('提交页面回归通过，覆盖并行实例基线、会话、按钮定位和 12 种点击结果，包括库存变更、迟到的成功提示。全部为本地夹具，域名解析已禁用，无真实请求。');
 } finally { await browser.close(); }
 

@@ -167,6 +167,11 @@ try {
   legacyConflict=false;app.store.patch(next,{operation:{...next.operation,at:Date.now()-3*60000,baselineIds:[]}});await page.evaluate(()=>refresh());
   await page.locator(`[data-detail="${next.id}"]`).click();await page.locator('#task-dialog').waitFor({state:'visible'});
   assert.equal(await page.locator('#attach-form').count(),1);const recheck=page.locator('#detail-content [data-command="recheck"]');assert.equal(await recheck.count(),1);
+  assert.equal(await recheck.isVisible(),false);
+  await page.locator('#manual-review summary').click();
+  const targetId=page.locator('#attach-form input');
+  await targetId.fill('mock-target');await targetId.blur();app.store.log(next,'info','核验页面刷新');
+  await page.evaluate(()=>refresh(true));assert.equal(await targetId.inputValue(),'mock-target');assert.equal(await recheck.isVisible(),true);
   page.once('dialog',confirmDialog=>void confirmDialog.accept());await recheck.click();
   await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('已清除此次提交记录'));
   assert.equal(next.operation,null);assert.equal(next.state,'cancelled');assert.ok(next.logs.some(l=>/重新核对/.test(l.message)));
@@ -227,6 +232,76 @@ try {
   await page.waitForTimeout(2300);const after=await topKey();
   assert.equal(after.key,before.key,JSON.stringify({before,after}));assert.ok(after.scrollTop>=before.scrollTop,JSON.stringify({before,after}));
   await page.locator('#close-dialog').click();
+  // 管理本地任务无需调起付费页面，暂停可恢复，删除必须明确确认。
+  const cardFor=t=>page.locator('[data-task-id="'+t.id+'"]');
+  const commandFor=(t,command)=>cardFor(t).locator('[data-command="'+command+'"]');
+  const remove=async(t,{detail=false,cancel=false}={})=>{
+    const button=detail?page.locator('#detail-content [data-command=delete]'):commandFor(t,'delete');
+    const response=cancel?null:page.waitForResponse(r=>r.url()===base+'/api/tasks/'+t.id+'/delete');
+    const prompt=page.waitForEvent('dialog');
+    const clicked=button.click(), question=await prompt;
+    const message=question.message();
+    if(cancel)await question.dismiss();else await question.accept();
+    await clicked;
+    assert.ok(message.includes(t.config.name));assert.match(message,/不会关闭云端实例、删除磁盘或撤销费用/);
+    if(!response)return;
+    const result=await response;
+    assert.equal(result.request().method(),'POST');assert.deepEqual(result.request().postDataJSON(),{confirmed:true});
+    if(result.ok())await cardFor(t).waitFor({state:'detached'});
+    return result;
+  };
+  const active=experiments.find(t=>t.config.experimentSlot===1);
+  await commandFor(active,'pause').click();await commandFor(active,'resume').waitFor();
+  assert.equal(active.state,'paused');await commandFor(active,'resume').click();await commandFor(active,'pause').waitFor();
+  assert.equal(active.state,'watching');
+  await remove(active,{cancel:true});assert.equal(active.state,'watching');
+  await page.setViewportSize({width:320,height:800});
+  assert.equal(await cardFor(active).evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'手机宽度下操作按钮应换行');
+  await page.setViewportSize({width:1440,height:1080});
+  // 删除后即使收到删除前的旧快照，也不能让它恢复显示。
+  const staleTasks=Promise.withResolvers(),allowStaleTasks=Promise.withResolvers();
+  await page.route(base+'/api/state',async route=>{
+    const snapshot=await route.fetch();staleTasks.resolve();
+    await allowStaleTasks.promise;await route.fulfill({response:snapshot});
+  },{times:1});
+  await page.evaluate(()=>{void refresh();});await staleTasks.promise;
+  assert.equal((await (await remove(active)).json()).retained,false);
+  allowStaleTasks.resolve();await page.waitForFunction(()=>!fetching);
+  assert.equal(await cardFor(active).count(),0);
+  // 已停止、已完成任务也可从卡片与详情中移除。提交中被拒绝时提示在弹窗内可见。
+  assert.equal((await remove(old)).ok(),true);
+  app.store.patch(logged,{state:'submitting'});await page.evaluate(()=>refresh(true));
+  await cardFor(logged).locator('[data-detail]').click();
+  assert.equal((await remove(logged,{detail:true})).status(),409);
+  await page.locator('#detail-command-error').waitFor();
+  assert.match(await page.locator('#detail-command-error').textContent(),/正在提交/);
+  app.store.patch(logged,{state:'completed'});await page.evaluate(()=>refresh(true));
+  assert.equal((await remove(logged,{detail:true})).ok(),true);
+  await page.locator('#task-dialog').waitFor({state:'hidden'});
+  // 未决记录移出任务列表，按相同条件再次创建时可找回，但不会直接恢复监测或再次下单。
+  const pending=experiments.find(t=>t.config.experimentSlot===2);
+  const op={id:'mock-order',stage:'click_started',at:Date.now()-180000,baselineIds:[]};
+  app.store.patch(pending,{state:'cancelled',operation:op});await page.evaluate(()=>refresh(true));
+  assert.equal((await (await remove(pending)).json()).retained,true);
+  await page.locator('#removed-submissions summary').waitFor();
+  assert.equal(await page.locator('#removed-count').textContent(),'1');
+  await selectSyntheticImage(page);await field('gpuModel').selectOption('RTX 4090');
+  await page.locator('[data-action-choice=execute]').click();
+  await field('experimentSlot').selectOption('2');await field('paidConsent').check();
+  await page.locator('#submit-task').click();await dialog.waitFor({state:'visible'});
+  assert.equal(await page.locator('#conflict-view').textContent(),'找回核对记录');
+  assert.equal(await page.locator('#replace-task').isHidden(),true);
+  await page.locator('#conflict-view').click();await page.locator('#task-dialog').waitFor({state:'visible'});
+  const restored=app.store.get(pending.id);assert.equal(restored.state,'paused');assert.equal(restored.operation.id,op.id);
+  await page.locator('#close-dialog').click();
+  assert.equal(await commandFor(restored,'resume').textContent(),'继续自动核对');
+  await commandFor(restored,'resume').click();await commandFor(restored,'pause').waitFor();
+  assert.equal(restored.state,'verifying');assert.equal(restored.operation.id,op.id);
+  assert.equal((await (await remove(restored)).json()).retained,true);
+  await page.locator('#removed-submissions summary').click();
+  await page.locator('#removed-list [data-command=restore]').click();await page.locator('#task-dialog').waitFor({state:'visible'});
+  assert.equal(app.store.get(pending.id).state,'paused');assert.equal(await page.locator('#removed-submissions').isHidden(),true);
+  await page.locator('#close-dialog').click();
   // 两个窗口可以先后连接不同账号。分别覆盖已显示的冲突、切换后才返回的冲突。
   let owner='synthetic-owner-a', holdConflict=false;
   const delayedConflict=Promise.withResolvers(), releaseConflict=Promise.withResolvers();
@@ -284,7 +359,7 @@ try {
   await page.waitForFunction(()=>!fetching);
   assert.equal(await latestModel.count(),1,'较早的心跳不能覆盖新同步的型号');
   assert.equal(app.store.data.notifications.length,0);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-  console.log('任务界面通过：旧 CUDA 错误定位、当前表单保留、查看日志、显式重建、提交保护、旧后台提示、已停止不明提交的重新核对与清除后新建、320～1440px 弹窗布局；任务队列自然增长、两列底齐、末条任务与提交可达、收起后刷新仍保持；详情日志往下翻时刷新与新增日志不会弹回最上面；无云端操作或通知。');
+  console.log('任务界面通过：任务暂停、恢复、删除、保留与找回提交记录、手动核验折叠、旧 CUDA 错误定位、当前表单保留、查看日志、显式重建、提交保护、旧后台提示、已停止不明提交的重新核对与清除后新建、320～1440px 弹窗布局；任务队列自然增长、两列底齐、末条任务与提交可达、收起后刷新仍保持；详情日志往下翻时刷新与新增日志不会弹回最上面；无云端操作或通知。');
 } finally {
   await browser?.close();await app?.close();const target=path.resolve(dir);
   assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-tasks-ui-isolated-'));fs.rmSync(target,{recursive:true,force:true});

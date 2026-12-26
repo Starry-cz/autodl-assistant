@@ -186,6 +186,9 @@ try {
     await page.evaluate(() => refresh());
     await details.click();
     assert.match(await page.locator('#detail-state').textContent(), kind==='boot'?/组合 · 原实例开机/:/组合 · 同区克隆/);
+    assert.equal(await page.locator('#manual-review').isVisible(), kind==='clone');
+    assert.equal(await page.locator('#attach-form').isVisible(), false);
+    if (kind==='clone') await page.locator('#manual-review summary').click();
     assert.equal(await page.locator('#attach-form').isVisible(), kind==='clone');
     assert.equal(await page.locator('#data-confirmed').isVisible(), kind==='clone');
     assert.match(await page.locator('.task-monitor-history summary').innerText(), /同区克隆库存趋势.*1 次采样/s);
@@ -198,6 +201,8 @@ try {
   app.store.patch(combo, {config:comboConfig, state:'attention', raceWinner:'clone', operation:{...operation,kind:'clone',stage:'click_started',receipt:null}});
   await page.evaluate(() => refresh());
   await details.click();
+  assert.equal(await page.locator('#detail-content [data-command=resume]').textContent(), '继续自动核对');
+  await page.locator('#manual-review summary').click();
   const recheck = page.locator('[data-command=recheck]');
   assert.match(await recheck.locator('..').innerText(), /保留本次克隆记录/);
   await page.route('**/api/tasks/*/recheck', route=>route.fulfill({json:{result:{cleared:false,extra:[]}}}));
@@ -214,13 +219,16 @@ try {
 
   // 用真实 Chromium DOM 验证官方开机确认框定位，仍只操作离线合成页面。
   const platformPage = await context.newPage();
+  const listUrl = 'https://www.autodl.com/console/instance/list';
+  await platformPage.route(listUrl, route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }));
+  await platformPage.goto(listUrl);
   let marked = false, confirmed = false;
   await platformPage.exposeFunction('recordConfirmation', () => {
     assert.equal(marked, true, '应先记录提交，再点击确定'); confirmed = true;
   });
   await platformPage.setContent(`<!doctype html><html lang="zh-CN"><body>
     <div class="el-table instance-table"><div class="el-table__header-wrapper"><table><thead><tr><th>实例ID/名称</th><th>地区</th><th>配置</th><th>状态</th><th>操作</th></tr></thead></table></div>
-    <div class="el-table__body-wrapper"><table><tbody><tr><td><div style="cursor:pointer">synthetic001-abcdef01</div><div><span>备注：target0001-abcdef01</span></div></td><td>北京B区</td><td>RTX 4090 * 1卡</td>
+    <div class="el-table__body-wrapper"><table><tbody><tr><td><div style="cursor:pointer">synthetic001-abcdef01</div><div><span>备注：target0001-abcdef01 运行中 GPU不足</span></div><div>北京B区</div></td><td></td><td>RTX 4090 * 1卡</td>
     <td id="platform-status">已关机</td><td><button id="power-on">开机</button><button>无卡模式开机</button></td></tr></tbody></table></div></div>
     <div class="el-message-box" style="display:none"><div class="el-message-box__message">确认开机吗？</div>
       <button id="confirm-on">确定</button><button>取消</button></div>
@@ -247,15 +255,22 @@ try {
   const platform = new AutoDLBrowserAdapter(dir);
   platform.page = platformPage;
   // 保留真实的行解析、按钮定位、弹框确认和结果读取，仅把导航限定在离线页面。
-  platform.goto = async () => {};
+  let loads = 0;
+  platform.goto = async url => { assert.equal(url, listUrl); loads++; };
+  platform.checkPage = async () => {};
   // 备注里的另一实例 ID 不能替代当前行主键，即使型号、地区完全相同。
   await assert.rejects(platform.findInstanceRow('target0001-abcdef01', 'RTX 4090'));
   assert.equal(marked, false);
   const bootTask = { config: { mode: 'boot', sourceId: 'synthetic001-abcdef01',
     regions: ['北京B区'], gpuModel: 'RTX 4090', gpuCount: 1 } };
   for (const kind of ['el-dialog', 'el-message']) {
+    const before = loads, inspection = {};
+    const initial = await platform.inspectBoot(bootTask, inspection);
+    assert.equal(initial.running, false, '实例备注不参与运行状态判断');
+    assert.equal(initial.gpuAvailable, null, '备注不参与库存判断');
     await platformPage.evaluate(value => { document.body.dataset.shortage = value; }, kind);
-    const shortage = await platform.boot(bootTask, () => assert.fail('缺卡时不能确认开机'));
+    const shortage = await platform.boot(bootTask, () => assert.fail('缺卡时不能确认开机'), inspection);
+    assert.equal(loads, before + 1, '一轮缺卡检查只加载一次实例列表');
     assert.equal(shortage.noStock, true);
     assert.equal(confirmed, false);
     assert.equal(await platformPage.getAttribute('body', 'data-unexpected'), null);
@@ -264,7 +279,17 @@ try {
       delete document.body.dataset.shortage;
     });
   }
-  const result = await platform.boot(bootTask, () => { marked = true; });
+  // 组合任务前一轮遭拒后必须查完整列表防迟到，但原机就在当前页时不应再次导航。
+  const combined = { config: { ...bootTask.config, mode: 'clone', raceBoot: true },
+    submitRejections: [{ at: Date.now(), baselineIds: [bootTask.config.sourceId] }] };
+  await platformPage.locator('#platform-status').evaluate(el => { el.textContent = '已关机 GPU充足'; });
+  const inspection = {};
+  const beforeInspection = loads;
+  await platform.inspectBoot(combined, inspection);
+  assert.equal(loads, beforeInspection + 1);
+  const beforeConfirm = loads;
+  const result = await platform.boot(combined, () => { marked = true; }, inspection);
+  assert.equal(loads, beforeConfirm);
   assert.deepEqual(result, {});
   assert.equal(confirmed, true);
   assert.equal(await platformPage.locator('#platform-status').textContent(), '开机中');

@@ -34,7 +34,7 @@ function sessionStamp(begin = false) {
   return !!current.token && !!saved && saved.token === current.token && saved.user === current.user;
 }
 
-function sourceFromApi(row) {
+export function sourceFromApi(row) {
   return { id: row.uuid, region: row.region_name, gpuModel: row.gpu_type_name, gpuCount: row.req_gpu_amount,
     stopped: row.status === 'shutdown', running: row.status === 'running', starting: row.status === 'starting',
     cardless: ['running', 'starting'].includes(row.status) && row.start_mode === 'non_gpu',

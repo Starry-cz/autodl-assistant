@@ -1,11 +1,13 @@
 export class AppError extends Error {
-  constructor(code, message, { retryable = false, status = 400, conflict, maxRetries, race = false, notCreated = false, unrecognized = false, absent = false, lateIds, hostProblem = false, noAutoBind = false } = {}) {
+  constructor(code, message, { retryable = false, status = 400, conflict, maxRetries, race = false, notCreated = false, stockChanged = false, unrecognized = false, absent = false, lateIds, hostProblem = false, noAutoBind = false } = {}) {
     super(message); this.name = 'AppError'; this.code = code;
     // race：候选在提交前被他人抢走或库存/价格变化，属于正常竞争，立即重查、不计错误、不退避。
     this.retryable = retryable || race; this.status = status;
     if (race) this.race = true;
     // notCreated：点击后平台明确拒绝，且两次读取实例列表都没有新实例，可清除提交记录。
     if (notCreated) this.notCreated = true;
+    // 平台要求重新选择 GPU，仍需单独核对是否出现新增实例。
+    if (stockChanged) this.stockChanged = true;
     // 未识别的回执不能作为平台拒绝创建的依据。
     if (unrecognized) this.unrecognized = true;
     // absent：所选地区的页面筛选中没有该 GPU 型号。

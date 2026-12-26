@@ -10,7 +10,7 @@ import { readAutodlObservatory } from './autodl-observatory.mjs';
 import { readAutodlIdentity } from './autodl-account.mjs';
 import { catalogRegionHasNoStock, readGpuCatalogApi, readTaskGpuCatalogApi, readMarketHostsApi } from './autodl-inventory.mjs';
 import { resolveBrowserLaunchOptions } from '../browser.mjs';
-import { IsolatedTaskPrechecks } from './autodl-precheck.mjs';
+import { IsolatedTaskPrechecks, sourceFromApi } from './autodl-precheck.mjs';
 const BASE = 'https://www.autodl.com';
 const LIST = `${BASE}/console/instance/list`;
 const escaped = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -52,32 +52,50 @@ const freshId = (i, baseline) => idsOf(i).find(id => !baseline.has(id)) || i.id;
 const hasId = (i, id) => idsOf(i).includes(id);
 // 平台拒绝创建时的提示：账户类问题需要人工处理，其余（库存不足、已被占用等）按竞争失败继续监测。
 const ACCOUNT_PROBLEM = /余额|欠费|充值|实名|认证|权限|封禁|冻结|限额|上限|配额/;
+// 平台要求刷新重选才算库存竞争失败。单独的库存变化说明、条件问句或受理回执不能作为重试依据。
+const STOCK_CHANGED = /^(?:(?:错误|提示)[：:\s]*)?GPU\s*库存发生变更\s*[，,]\s*请刷新后重新选择[。！!]?$/i;
 // 平台可能在打开确认框之前或确认之后告知缺卡。两处共用判断，账户限制始终优先。
 const BOOT_NO_STOCK = /已租满|GPU\s*(?:库存)?不足|(?:暂无|没有|无)\s*(?:可用|空闲)\s*(?:GPU|显卡)|(?:GPU|显卡)[^。；]{0,20}(?:库存不足|资源不足)|当前主机[^。；]{0,20}(?:库存不足|资源不足)/i;
 // 等待受理、条件询问或需要验证时，即使提到缺卡，也没有足够证据重试付费操作。
 const UNCERTAIN_FEEDBACK = /正在排队|排队中|已受理|请求处理中|正在处理|是否继续|人工验证|安全验证|验证码/;
-function bootFeedback({ toasts, dialogs }) {
+function bootFeedback({ toasts, dialogs, others = [] }) {
   const messages = [...toasts, ...dialogs];
   const uncertain = messages.find(text => UNCERTAIN_FEEDBACK.test(text));
   if (uncertain) return { message: uncertain, unclear: true };
   const account = messages.find(text => ACCOUNT_PROBLEM.test(text));
   if (account) return { message: account };
   const message = messages[0];
-  if (message && BOOT_NO_STOCK.test(message))
+  if (messages.some(text => STOCK_CHANGED.test(text)) && (others.length || messages.some(text => !STOCK_CHANGED.test(text))))
+    return { message, unclear: true };
+  if (message && (BOOT_NO_STOCK.test(message) || STOCK_CHANGED.test(message)))
     return { noStock: true, message: '平台明确提示缺卡：' + redact(message) + '；继续等待原实例' };
   return { message };
 }
 // 新租和克隆点击后，仅把独立的缺卡结论当成拒绝；条件说明、排队提示仍须保留提交记录。
 const GPU_REJECTION = /^(?:(?:错误|提示)[：:\s]*)?(?:(?:当前|该|所选|此)(?:主机|地区|区域)?)?\s*(?:(?:(?:空闲|可用)\s*)?(?:GPU|显卡)\s*(?:库存|资源)?\s*不足|(?:暂无|没有|无)\s*(?:可用|空闲)\s*(?:GPU|显卡))\s*(?:[，,。；;！!]\s*请(?:稍后再试|稍后重试|重新选择主机))?[。！!]?$/i;
+const isStockRejection = text => GPU_REJECTION.test(text) || STOCK_CHANGED.test(text);
 // 不是 Element 提示组件的新元素，只有出现这些明确的失败说法才算报错，避免把页面其他变化当成拒绝。
-const STRONG_FAILURE_TEXT = new RegExp(/租满|已满|售罄|库存不足|资源不足|GPU不足|余额不足|无法创建|创建失败|开机失败|请更换主机/.source + '|' + GPU_REJECTION.source, 'i');
+const STRONG_FAILURE_TEXT = new RegExp(/租满|已满|售罄|库存不足|资源不足|GPU不足|余额不足|无法创建|创建失败|开机失败|请更换主机/.source + '|' + GPU_REJECTION.source + '|' + STOCK_CHANGED.source, 'i');
 // 点击后新出现的提示是否表示失败。AutoDL 的“该主机已租满”是无图标、标题为“错误”的通知（2026-10-29 用户截图）。
 const FAILURE_TEXT = new RegExp(/不足|不可用|失败|错误|异常|请更换/.source + '|' + STRONG_FAILURE_TEXT.source, 'i');
 // AutoDL 下单前的架构提示（如“Blackwell架构的GPU（如50系列等）, 该架构的GPU需使用CUDA12.8及以上版本的CUDA”）。
 // 这类问题换主机也解决不了，识别后停止任务并说明，不反复点击。
 const ARCH_DIALOG = /架构的\s*GPU[\s\S]{0,60}需使用\s*CUDA\s*\d/;
-// 点击“创建并开机”前标记已显示的提示与弹窗，并记录此后新加入页面的元素；点击后只读取新出现的。
-// 不依赖某一种提示组件：任何新出现的浮层、表单校验错误或气泡确认框都会被读到并写入诊断。只读页面，不点击任何弹窗按钮。
+// 只监听当前网页的变化。先检查一次，避免错过上一轮读取与安装监听器之间刚出现的提示。
+function waitForBootSignal() {
+  const ready = () => [...document.querySelectorAll('.el-message-box, .el-message, .el-notification, .el-dialog, [role="alert"], [role="dialog"], [role="alertdialog"]')]
+    .filter(el => !window.__autodlClickSeen?.has(el) && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && el.innerText.trim());
+  const existing = new Set(ready());
+  if ([...existing].some(el => el.matches('.el-message-box') && el.innerText.includes('确认开机吗？'))) return;
+  return new Promise(resolve => {
+    const finish = () => { observer.disconnect(); clearTimeout(timer); resolve(); };
+    const observer = new MutationObserver(() => { if (ready().some(el => !existing.has(el))) finish(); });
+    // 非标准浮层、纯 CSS 显示等仍走原来的定时检查。
+    const timer = setTimeout(finish, 100);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+  });
+}
+// 点击前标记已显示的提示与弹窗，点击后只读取新出现的提示。只读页面，不点击任何弹窗按钮。
 function clickSignals([mode, pattern, strongPattern]) {
   const failure = new RegExp(pattern.source, pattern.flags), strong = new RegExp(strongPattern.source, strongPattern.flags);
   const seen = window.__autodlClickSeen ||= new WeakSet();
@@ -363,10 +381,13 @@ export class AutoDLBrowserAdapter {
   async settle() {
     // 初始空表也可能只是异步加载，不能将其立刻当作零库存/空基线。
     await this.page.waitForLoadState('networkidle', { timeout: 12000 }).catch(() => {});
+    await this.waitForLoadingMask();
+    await sleep(400);
+  }
+  async waitForLoadingMask() {
     await this.page.waitForFunction(() => [...document.querySelectorAll('.el-loading-mask')]
       .every(e => !e.getClientRects().length || getComputedStyle(e).visibility === 'hidden'), null, { timeout: 15000 })
       .catch(() => { throw new AppError('LOADING', 'AutoDL 资源列表仍在加载', { retryable: true }); });
-    await sleep(400);
   }
   async goto(url) {
     const p = await this.browser();
@@ -383,16 +404,19 @@ export class AutoDLBrowserAdapter {
   radioLabel(name) {
     return this.page.locator('label[role="radio"]').filter({ hasText: new RegExp(`^\\s*${escaped(name)}\\s*$`) });
   }
-  async radio(name) {
+  async radio(name, { deferSettle = false } = {}) {
     const label = this.radioLabel(name);
     if (await label.count() !== 1) fail('DOM_CHANGED', `无法唯一定位选项“${name}”，请检查 AutoDL 页面是否更新`);
     const input = label.locator('input[type="radio"]');
     if (!(await input.isEnabled())) fail('OPTION_DISABLED', `AutoDL 选项“${name}”不可用`);
     // 已选中时页面没有变化，不必再等待列表重新加载。
-    if (await input.isChecked()) return;
+    if (await input.isChecked()) return false;
     await label.click();
-    await this.settle();
+    // 只有主机选择可与后续扩容共用一次结算等待。地区、卡数等会刷新列表，仍逐项等待。
+    if (deferSettle) await this.waitForLoadingMask();
+    else await this.settle();
     if (!(await input.isChecked())) fail('DOM_CHANGED', `未能选中“${name}”`);
+    return true;
   }
   // control 读取匹配项并点击；name 用于错误提示，便于判断具体是哪个选项未生效。
   checkboxControl(label) {
@@ -427,7 +451,7 @@ export class AutoDLBrowserAdapter {
     if (rows[0].missing) fail('DOM_CHANGED', '复选框“' + name + '”缺少可核验的勾选控件，请检查 AutoDL 页面是否更新');
     if (rows[0].checked === null) fail('CHECKBOX_STATE', '复选框“' + name + '”的原生勾选与页面样式不一致，无法确认当前状态；本次未提交', LIMITED_RETRY);
     // 已是所需状态时不点击，即使平台把它设为只读也无需改动。
-    if (rows[0].checked === checked) return;
+    if (rows[0].checked === checked) return false;
     if (rows[0].disabled) fail('OPTION_DISABLED', 'AutoDL 选项“' + name + '”当前不可用，无法' + want + '；本次未提交');
     // 自己判定的“点击前已变化”表示没有点击，直接停止；浏览器异常无法确定是否已点击，只等待、不重复点击。
     let uncertain = false;
@@ -439,7 +463,7 @@ export class AutoDLBrowserAdapter {
     // 平台可能异步提交勾选结果：只等待、不重复点击，以免把已生效的选择又点回去。
     for (const deadline = Date.now() + this.checkboxTimeoutMs; ;) {
       rows = await control.read();
-      if (rows.length === 1 && rows[0].checked === checked) return;
+      if (rows.length === 1 && rows[0].checked === checked) return true;
       if (Date.now() >= deadline) break;
       await sleep(100);
     }
@@ -454,7 +478,7 @@ export class AutoDLBrowserAdapter {
         throw new AppError('LIST_LOADING', '实例列表尚无可核实的内容或空态，稍后重新读取，不会以空基线提交', { retryable: true });
       return { texts, instances: [], rows: [] };
     }
-    const instances = nonempty.map(row => parseInstanceRow(row.text, expectedModel, row.instanceId));
+    const instances = nonempty.map(row => parseInstanceRow(row.text, expectedModel, row.instanceId, row.statusText));
     if (instances.some(instance => !instance))
       fail('DOM_CHANGED', '实例列表包含无法识别的行，已停止以免漏记提交前实例；请核对 AutoDL 页面');
     return { texts, instances, rows: nonempty };
@@ -462,7 +486,7 @@ export class AutoDLBrowserAdapter {
   async readInstanceRow(row, expectedModel = '') {
     const values = await row.evaluateAll(readInstanceRowElements);
     if (values.length !== 1) fail('INSTANCE', '实例行已变化，请重新读取列表');
-    return parseInstanceRow(values[0].text, expectedModel, values[0].instanceId);
+    return parseInstanceRow(values[0].text, expectedModel, values[0].instanceId, values[0].statusText);
   }
   // settled：调用方刚完成导航与加载等待时，跳过第一次重复等待。
   async scanInstances(expectedModel = '', { settled = false } = {}) {
@@ -501,30 +525,52 @@ export class AutoDLBrowserAdapter {
     return readAutodlObservatory(this, 'bills', { order_uuid: '', sub_name: '', date_from: dateFrom, date_to: dateTo,
       page_index: pageIndex, page_size: pageSize, bill_type: '' });
   }
-  async inspectBoot(t) {
+  async inspectBoot(t, inspection) {
     // 组合任务改走原机前也检查先前明确拒绝后的迟到克隆，不能绕开克隆准备阶段原有的延迟创建保护。
     if (t.config.raceBoot && (t.submitRejections || []).some(record => Date.now() - record.at < 30 * 60000)) {
       const rows = await this.instances(t.config.gpuModel);
       this.lateCreation(t, rows);
       const info = rows.find(row => hasId(row, t.config.sourceId));
-      return validateBootSource(t.config, info && { ...info, id: t.config.sourceId });
+      const source = validateBootSource(t.config, info && { ...info, id: t.config.sourceId });
+      // 刚刚已经读完整个列表。若原机就在当前页，保留精确定位，仍由 boot 重读状态。
+      if (inspection && source.stopped && source.gpuAvailable === true) {
+        const match = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel, { currentPageOnly: true });
+        if (match) Object.assign(inspection, { row: match.row, page: this.page, sourceId: source.id, at: Date.now() });
+      }
+      return source;
     }
-    const { info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel);
-    return validateBootSource(t.config, info);
+    const { row, info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel);
+    validateBootSource(t.config, info);
+    if (inspection) Object.assign(inspection, { row, page: this.page, sourceId: info.id, at: Date.now() });
+    return info;
   }
   // 已核对 2026-11-05 官方公开前端 index.7d7f696b.js：普通实例“开机”先弹出
   // “确认开机吗？”；点击对话框“确定”才提交有卡开机，不使用“更多”里的无卡入口。
-  async boot(t, mark) {
-    const { row, info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel);
+  async boot(t, mark, inspection) {
+    // 同一轮已加载的列表只复用精确绑定 ID 的定位器，不复用旧库存或状态。
+    // 没有本轮定位、页面变化或定位已过期时走原来的完整导航。
+    let row, info;
+    if (inspection?.row && inspection.sourceId === t.config.sourceId && inspection.page === this.page
+      && Date.now() - inspection.at < 2000 && this.page.url().split(/[?#]/)[0] === LIST) {
+      await this.checkPage();
+      row = inspection.row;
+      try { info = await this.readInstanceRow(row, t.config.gpuModel); }
+      catch (error) { if (error.code !== 'INSTANCE') throw error; }
+    }
+    if (!info) ({ row, info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel));
     validateBootSource(t.config, info);
     // 二次核验变成未知也不能替组合任务占用付费执行权；下一轮可继续检查同区克隆。
-    if (!info.stopped || info.gpuAvailable === false || t.config.raceBoot && info.gpuAvailable !== true)
+    if (info.stopped && !info.running && info.gpuAvailable === false)
+      return { noStock: true, message: '开机前复核时原实例所在主机 GPU 不足，继续监测' };
+    if (!info.stopped || info.running || info.starting || t.config.raceBoot && info.gpuAvailable !== true)
       return { notSubmitted: true, message: '原实例状态或库存已变化，未点击开机' };
     const start = row.getByRole('button', { name: '开机', exact: true });
-    if (await start.count() !== 1 || !await start.isEnabled()) fail('BOOT_BUTTON', '原实例的开机按钮不可用，请在 AutoDL 核对');
+    const dialog = this.page.locator('.el-message-box:visible').filter({ hasText: '确认开机吗？' });
+    const [oldDialogs, starts] = await Promise.all([dialog.count(), start.count()]);
+    if (oldDialogs) fail('BOOT_CONFIRM', '页面已有开机确认框，未重复点击，请先核对原实例');
+    if (starts !== 1 || !await start.isEnabled()) fail('BOOT_BUTTON', '原实例的开机按钮不可用，请在 AutoDL 核对');
     await this.markClickSignals();
     await start.click();
-    const dialog = this.page.locator('.el-message-box:visible').filter({ hasText: '确认开机吗？' });
     // 缺卡时可能只有短暂提示，等满 8 秒再读会漏掉它。只观察本次点击后新出现的提示。
     const deadline = Date.now() + 8000;
     for (;;) {
@@ -533,16 +579,31 @@ export class AutoDLBrowserAdapter {
       if (feedback.unclear || feedback.message && !feedback.message.includes('确认开机吗？')) fail('BOOT_CONFIRM', feedback.message);
       if (await dialog.count()) break;
       if (Date.now() >= deadline) fail('BOOT_CONFIRM', '没有出现“确认开机吗？”对话框；未确认开机，请查看专用浏览器');
-      await sleep(100);
+      await this.page.evaluate(waitForBootSignal);
     }
-    if (await dialog.count() !== 1) fail('BOOT_CONFIRM', '开机确认对话框不唯一，未确认');
-    const confirm = dialog.getByRole('button', { name: '确定', exact: true });
-    if (await confirm.count() !== 1 || !await confirm.isEnabled()) fail('BOOT_CONFIRM', '开机确认按钮不可用，未确认');
-    await this.markClickSignals();
-    // 费用确认前重新核对任务所属账号；异步身份查询结束后仍由同步 mark 记录点击边界。
-    if (this.verifyTaskOwner) await this.verifyTaskOwner(t);
-    mark();
-    await confirm.click();
+    // 看到本轮确认框才发起账号复核。锁定此刻的按钮，框被替换时不能点击新框。
+    let buttons = [];
+    try {
+      const checkButton = async () => {
+        buttons = await dialog.getByRole('button', { name: '确定', exact: true }).elementHandles();
+        if (buttons.length !== 1 || !await buttons[0].isEnabled()) fail('BOOT_CONFIRM', '开机确认按钮不可用，未确认');
+      };
+      // 两边都收尾后才释放工作页，避免账号核验请求晚于下一轮返回。
+      const [owner, controls] = await Promise.allSettled([this.verifyTaskOwner?.(t), checkButton()]);
+      if (owner.status === 'rejected') throw owner.reason;
+      if (controls.status === 'rejected') throw controls.reason;
+      const confirm = buttons[0];
+      const [signals, count, visible, enabled] = await Promise.all([this.clickSignals(), dialog.count(), confirm.isVisible(), confirm.isEnabled()]);
+      const late = bootFeedback({ ...signals, dialogs: signals.dialogs.filter(text => !text.includes('确认开机吗？')) });
+      if (late.noStock) return late;
+      if (late.message) fail('BOOT_CONFIRM', late.message);
+      if (count !== 1 || !visible || !enabled) fail('BOOT_CONFIRM', '开机确认框或按钮已变化，未确认');
+      await this.markClickSignals();
+      mark();
+      await confirm.click();
+    } finally {
+      await Promise.all(buttons.map(button => button.dispose().catch(() => {})));
+    }
     for (let turn = 0; turn < 20; turn++) {
       const feedback = bootFeedback(await this.clickSignals());
       if (feedback.noStock) return feedback;
@@ -561,8 +622,8 @@ export class AutoDLBrowserAdapter {
     // 页面没有结果不能视为失败，交给引擎只读核对，不再次点击。
     return { unclear: true };
   }
-  async findInstanceRow(id, expectedModel = '') {
-    await this.goto(LIST);
+  async findInstanceRow(id, expectedModel = '', { currentPageOnly = false } = {}) {
+    if (!currentPageOnly) await this.goto(LIST);
     for (let turn=0; turn<100; turn++) {
       const page = await this.readInstancePage(expectedModel);
       const matched = page.instances.map((info, i) => ({ info, raw: page.rows[i] })).filter(({ info }) => info.id === id);
@@ -575,6 +636,7 @@ export class AutoDLBrowserAdapter {
         if (await row.count() !== 1) fail('INSTANCE', '目标实例的身份列已变化，请重新读取列表');
         return { row, info };
       }
+      if (currentPageOnly) return null;
       const next = this.page.locator('.el-pagination .btn-next:visible');
       if (!(await next.count()) || !(await next.isEnabled())) break;
       const before = await this.page.locator('table tbody tr').allInnerTexts(); await next.click();
@@ -926,43 +988,77 @@ export class AutoDLBrowserAdapter {
     return !!p && p.taskId === t.id && p.region === candidate.region && p.page === this.page && !this.page?.isClosed?.()
       && this.page.url?.() === p.url && Date.now() - p.at < 30000;
   }
+  // 已命中且留在同一表单时，复用工作台的只读实例查询。只接受数据完整的单页结果，
+  // 不缓存，不把未读完的分页或缺失的字段当作“未创建”。网络、登录和限流异常不追加请求。
+  async readBaseline() {
+    const { list, result_total: total } = await this.observatoryInstances({ pageIndex: 1, pageSize: 100 });
+    if (!Array.isArray(list) || !list.length || total !== list.length || total > 100) return null;
+    if (list.some(row => typeof row?.uuid !== 'string' || !/^[a-z0-9]{8,24}-[a-z0-9]{6,24}$/i.test(row.uuid)
+      || !row.region_name || !row.gpu_type_name || !Number.isSafeInteger(row.req_gpu_amount) || row.req_gpu_amount < 1 || !row.status)
+      || new Set(list.map(row => row.uuid)).size !== total) return null;
+    return list.map(sourceFromApi);
+  }
   // 在另一个标签页读取实例全集，作为提交前对账基线；主标签页同时继续填写表单。
   // Playwright 启动的浏览器中非当前标签页不降频（2026-10-29 本机 Edge 实测），读取与等待可正常进行。
-  async startBaseline(model) {
+  async startBaseline(model, task) {
+    if (task?.ownerId && this.verifyTaskOwner && this.session.state === 'ready') {
+      const listedAt = Date.now(), result = this.readBaseline();
+      result.catch(() => {});
+      return {
+        listedAt,
+        collect: async () => {
+          const rows = await result;
+          if (rows && (task.config.mode !== 'clone' || rows.some(row => row.id === task.config.sourceId))) return rows;
+          // 空表、多页或缺少可信主键等情形仍从官方页面核对完整列表。
+          const tab = await this.startBaseline(model);
+          try { return await tab.collect(); } finally { await tab.close(); }
+        },
+        close: () => result.catch(() => {}),
+      };
+    }
     const main = this.page, tab = await this.context.newPage(), adapter = this;
-    tab.setDefaultTimeout(12000); tab.setDefaultNavigationTimeout(30000);
-    await main.bringToFront().catch(() => {});
-    const view = Object.create(this, {
-      page: { value: tab, writable: true },
-      browser: { value: async () => { if (tab.isClosed()) fail('BASELINE', '读取实例基线的标签页已关闭'); return tab; } },
-      setSession: { value: (...args) => adapter.setSession(...args) },
-    });
-    const done = view.goto(LIST); done.catch(() => {});
-    return {
-      collect: async () => { await done; return view.scanInstances(model, { settled: true }); },
-      close: () => tab.close().catch(() => {}),
-    };
+    const close = () => tab.close().catch(() => {});
+    try {
+      tab.setDefaultTimeout(12000); tab.setDefaultNavigationTimeout(30000);
+      await main.bringToFront().catch(() => {});
+      const view = Object.create(this, {
+        page: { value: tab, writable: true },
+        browser: { value: async () => { if (tab.isClosed()) fail('BASELINE', '读取实例基线的标签页已关闭'); return tab; } },
+        setSession: { value: (...args) => adapter.setSession(...args) },
+      });
+      // 第一页在此发起读取。填写表单和翻页的耗时也计入源实例状态的有效期。
+      const listedAt = Date.now(), done = view.goto(LIST);
+      done.catch(() => {});
+      return {
+        listedAt,
+        collect: async () => { await done; return view.scanInstances(model, { settled: true }); },
+        close: async () => { await close(); await done.catch(() => {}); },
+      };
+    } catch (error) { await close(); throw error; }
   }
   async prepare(t, candidate, source) {
     const c = t.config, started = Date.now(), reuse = this.canReuseProbe(t, candidate);
     this.probed = null;
-    // 提交前保存实例全集作为对账基线：与表单准备并行，在点击前读取完成。
-    const baseline = await this.startBaseline(c.gpuModel);
+    // 复用扫描页面时先并行核验筛选项。提前接住开页错误，选主机前仍须等待主标签恢复。
+    const opening = this.startBaseline(c.gpuModel, reuse ? t : null);
+    opening.catch(() => {});
     try {
       if (!reuse) {
+        await opening;
         if (c.mode === 'clone') source = await this.openClone(t);
         else await this.goto(`${BASE}/create`);
       }
       // 复用时这些选项通常已是所需状态，只核对、不点击也不等待。
       await this.radio('按量计费');
-      let current;
+      let current, hostChanged;
       try {
         await this.radio(candidate.region); await this.selectModel(c.gpuModel); await this.radio(String(c.gpuCount));
+        await opening;
         // 主机排序可能变化；准确定位后重读命中页，不沿用 probe 的库存和报价。
         await this.locateHost(candidate.id);
         current = (await this.readHosts(candidate.region, c.gpuModel)).find(h => h.id === candidate.id);
         if (!current || candidateReasons(current,c,source).length) throw new AppError('RESOURCE_GONE', '候选主机库存或价格已改变，继续监测', RACE);
-        await this.radio(candidate.id);
+        hostChanged = await this.radio(candidate.id, { deferSettle: c.mode === 'clone' });
       } catch (error) {
         // 仅资源选项从可选变灰属于竞争；计费方式、镜像等配置问题仍需单独处理。
         if (error.code !== 'OPTION_DISABLED') throw error;
@@ -972,15 +1068,19 @@ export class AutoDLBrowserAdapter {
       // 这台主机满足不了任务的卡数，换下一台；不当作页面故障停下任务。
       await this.checkGpuCountKept(c.gpuCount);
       const extraDiskGB = requiredDiskGB(c,source);
+      let expansionChanged;
       const expand = this.page.locator('label.el-checkbox').filter({hasText:/^\s*需要扩容\s*$/});
       // 这台主机给不了所需扩容（“需要扩容”不可选，或填入的容量被页面改小）：未点击，换下一台主机并暂时不选它。
       try {
-        await this.checkbox(expand,extraDiskGB > 0,'需要扩容');
+        expansionChanged = await this.checkbox(expand,extraDiskGB > 0,'需要扩容');
         if (extraDiskGB > 0) {
           const spin = this.page.getByRole('spinbutton');
           if (await spin.count() !== 1) fail('DISK_DOM', '无法唯一定位数据盘扩容输入框');
-          await spin.fill(String(extraDiskGB)); await spin.blur();
-          if (Number(await spin.inputValue()) !== extraDiskGB) throw new AppError('DISK_REFUSED', '这台主机没有接受 ' + extraDiskGB + ' GB 数据盘扩容');
+          if (Number(await spin.inputValue()) !== extraDiskGB) {
+            await spin.fill(String(extraDiskGB)); await spin.blur();
+            expansionChanged = true;
+            if (Number(await spin.inputValue()) !== extraDiskGB) throw new AppError('DISK_REFUSED', '这台主机没有接受 ' + extraDiskGB + ' GB 数据盘扩容');
+          }
         }
       } catch (error) {
         if (!['OPTION_DISABLED', 'DISK_REFUSED'].includes(error.code)) throw error;
@@ -988,10 +1088,10 @@ export class AutoDLBrowserAdapter {
       }
       let image = '继承源实例系统盘';
       if (c.mode === 'create') image = await this.selectImage(c);
-      await this.settle();
+      // 已是目标主机且扩容值完全一致时，无需触发再次计算。其他情况等变更结算后再读报价。
+      if (c.mode !== 'clone' || hostChanged || expansionChanged !== false) await this.settle();
       const formMs = Date.now() - started;
-      // 源实例状态的读取时间记为读取实例列表之前，不把读取所花的时间算作“刚核验过”。
-      const listedAt = Date.now();
+      const baseline = await opening;
       const before = await baseline.collect();
       this.lateCreation(t, before);
       // 克隆：用同一份实例列表复核源实例仍存在、已关机且规格不变。
@@ -1003,8 +1103,12 @@ export class AutoDLBrowserAdapter {
       const reasons = verifyQuote(quote,c,source);
       if (reasons.length) fail('QUOTE', `最终费用或配置校验失败：${reasons.join('、')}`);
       if (!(await (await this.submitButton()).isEnabled())) fail('SUBMIT_DISABLED', 'AutoDL 的“创建并开机”按钮不可用，请检查余额、镜像与配置');
-      this.prepared = { taskId:t.id, quote, source, sourceCheckedAt: c.mode === 'clone' ? listedAt : null }; return quote;
-    } finally { await baseline.close(); }
+      this.prepared = { taskId:t.id, quote, source, sourceCheckedAt: c.mode === 'clone' ? baseline.listedAt : null }; return quote;
+    } finally {
+      // 表单先失败时也等并行创建的只读标签返回并关闭，不把它留到下一轮。
+      const baseline = await opening.catch(() => null);
+      await baseline?.close();
+    }
   }
   // 此前被拒绝或确认未创建的点击之后（30分钟内），实例列表出现了与任务相符的新实例：可能是平台延迟创建，停止并请用户核对，不再点击。
   // 不限于被拒绝时的那台主机，否则延迟创建在 A 主机、下一次在 B 主机点击成功，会多租一台。别的任务已绑定的实例不算。
@@ -1080,10 +1184,13 @@ export class AutoDLBrowserAdapter {
       return validateCloneSource(t.config, info);
     } finally { this.page = main; await check.close(); }
   }
-  async verifyPreparedForm(t, quote) {
+  assertPrepared(t, quote) {
     if (t.config.action !== 'execute' || !t.config.paidConsent) fail('CONSENT','此任务未授权付费提交');
     if (this.prepared?.taskId !== t.id || this.prepared.quote !== quote) fail('PREPARATION','创建表单与当前任务不一致');
     if (Date.now() - quote.preparedAt > 60000) throw new AppError('QUOTE_STALE','报价已超过60秒，重新检查资源',RACE);
+  }
+  async verifyPreparedForm(t, quote) {
+    this.assertPrepared(t, quote);
     await this.checkPage();
     const candidate = this.radioLabel(quote.host.id), matches = await candidate.count();
     if (!matches) throw new AppError('RESOURCE_GONE', '候选主机已不在资源列表中，继续监测', RACE);
@@ -1094,7 +1201,8 @@ export class AutoDLBrowserAdapter {
     const money = parseQuoteText(await this.page.locator('body').innerText());
     const freshQuote = {...quote,host:host || {},...money};
     // 库存、价格等在点击前变化属于竞争失败：不点击，立即重新监测。
-    if (verifyQuote(freshQuote,t.config,this.prepared.source).length) throw new AppError('QUOTE_CHANGED','点击前库存或费用已改变，未提交，重新监测',RACE);
+    if (money.hourly !== quote.hourly || money.storageDaily !== quote.storageDaily || verifyQuote(freshQuote,t.config,this.prepared.source).length)
+      throw new AppError('QUOTE_CHANGED','点击前库存或费用已改变，未提交，重新监测',RACE);
     if (!(await this.radioLabel('按量计费').locator('input').isChecked())) fail('BILLING','计费方式已改变');
     await this.checkGpuCountKept(t.config.gpuCount);
     if (!(await this.radioLabel(quote.host.region).locator('input').isChecked())) fail('REGION_CHANGED','监测地区选择已改变');
@@ -1111,21 +1219,19 @@ export class AutoDLBrowserAdapter {
     }
     const button = await this.submitButton({ race: true });
     if (!(await button.isEnabled())) throw new AppError('RESOURCE_GONE','提交按钮已不可用，重新监测',RACE);
-    return freshQuote;
+    return button;
   }
   async submit(t, quote, mark, beforeClick = async () => {}) {
-    const freshQuote = await this.verifyPreparedForm(t, quote);
-    await beforeClick(freshQuote);
+    // 余额核对使用刚准备并保存的报价。等所有可能耗时的读取结束后才做一次最终复核。
+    this.assertPrepared(t, quote);
+    await beforeClick(quote);
     // 准备阶段已用点击前的实例列表复核源实例；间隔较长时再单独核验一次。
     if (t.config.mode === 'clone' && !(Date.now() - (this.prepared.sourceCheckedAt || 0) < 15000)) await this.revalidateSource(t);
-    const finalQuote = await this.verifyPreparedForm(t, quote);
-    if (finalQuote.hourly !== freshQuote.hourly || finalQuote.storageDaily !== freshQuote.storageDaily)
-      throw new AppError('QUOTE_CHANGED', '余额/源实例检查期间报价改变，未提交，重新监测', RACE);
-    if (t.state === 'paused' || t.state === 'cancelled') fail('CANCELLED', '任务已暂停或停止，未提交');
-    const button = await this.submitButton({ race: true }), formUrl = this.page.url();
-    await this.markClickSignals();
-    // 提交瞬间再次确认账号，防止用户在准备表单后切换登录；不改变 mark 的同步合同。
     if (this.verifyTaskOwner) await this.verifyTaskOwner(t);
+    // 账号请求期间主机仍可能被抢走，最后以页面上的库存、价格、扩容和唯一按钮为准。
+    const button = await this.verifyPreparedForm(t, quote), formUrl = this.page.url();
+    if (t.state === 'paused' || t.state === 'cancelled') fail('CANCELLED', '任务已暂停或停止，未提交');
+    await this.markClickSignals();
     mark(); // 从此以后任何异常一律对账，不重试创建。
     await button.click();
     // 只读取页面结果；未经验证的弹窗不会被猜测确认，防止触发其他付费/破坏操作。
@@ -1173,14 +1279,24 @@ export class AutoDLBrowserAdapter {
       const now = await this.clickSignals(), toast = now.toasts[0], dialog = now.dialogs[0];
       if (now.others?.length || now.button || now.path) last = { others: now.others?.length ? now.others : last.others, button: now.button, path: now.path };
       // 缺卡与其他错误或确认弹窗同时出现，无法确定哪条对应本次提交，不清除点击记录。
-      const shortage = GPU_REJECTION.test(dialog || toast || '');
-      if (shortage && [...now.dialogs, ...now.toasts].some(text => !GPU_REJECTION.test(text)))
-        return { kind: 'unknown', others: [...now.dialogs, ...now.toasts], waitedMs: Date.now() - started };
-      if (dialog && !(busy(now) && shortage)) return { kind: 'dialog', message: dialog };
-      if (toast && !(busy(now) && Date.now() < started + this.clickLoadingMs)) {
-        // 报错后再观察片刻：若页面仍跳回实例列表，按已受理处理。
-        for (const grace = Date.now() + this.rejectGraceMs; Date.now() < grace; await sleep(this.clickPollMs)) if (accepted()) return { kind: 'accepted' };
-        return busy(now) ? { kind: 'unknown', others: [toast], busy: true, path: now.path, waitedMs: Date.now() - started } : { kind: 'rejected', message: toast };
+      const messages = [...now.dialogs, ...now.toasts];
+      const shortage = messages.some(isStockRejection);
+      if (shortage && (last.others.length || !messages.every(isStockRejection)))
+        return { kind: 'unknown', others: [...messages, ...last.others], waitedMs: Date.now() - started };
+      if (dialog && !shortage) return { kind: 'dialog', message: dialog };
+      if ((toast || dialog) && !busy(now)) {
+        // 缺卡提示可能先于受理跳转、成功提示或加载动画出现。观察期内信号矛盾就保留点击记录。
+        for (const grace = Date.now() + this.rejectGraceMs; Date.now() < grace;) {
+          await sleep(this.clickPollMs);
+          if (accepted()) return { kind: 'accepted' };
+          if (!shortage) continue;
+          const late = await this.clickSignals();
+          if (accepted()) return { kind: 'accepted' };
+          const extra = [...late.dialogs, ...late.toasts].filter(text => !isStockRejection(text)).concat(late.others || []);
+          if (busy(late) || extra.length)
+            return { kind: 'unknown', others: [...messages, ...extra], busy: busy(late), waitedMs: Date.now() - started };
+        }
+        return dialog ? { kind: 'dialog', message: dialog } : { kind: 'rejected', message: toast };
       }
       if (Date.now() >= deadline) {
         if (busy(now) && Date.now() < started + this.clickLoadingMs) { deadline = started + this.clickLoadingMs; continue; }
@@ -1195,6 +1311,7 @@ export class AutoDLBrowserAdapter {
   async confirmNotCreated(t, quote, message, { archBlocked = false } = {}) {
     this.prepared = null;
     const baseline = new Set(quote.baselineIds || []), shown = redact(message).slice(0, 160);
+    const stockChanged = STOCK_CHANGED.test(message);
     for (let pass = 0; pass < 2; pass++) {
       if (pass) await sleep(this.rejectRecheckMs);
       let rows;
@@ -1204,6 +1321,7 @@ export class AutoDLBrowserAdapter {
           if (error.code !== 'LIST_LOADING' || attempt >= 2) {
             // 平台已报拒绝，核对时断网或退出登录不能让后续出现的其他实例被自动认领。
             error.noAutoBind = true;
+            if (stockChanged && !SESSION_ERRORS.includes(error.code) && !error.code?.startsWith('ACCOUNT_')) error.stockChanged = true;
             throw error;
           }
           await sleep(1500);
@@ -1218,7 +1336,7 @@ export class AutoDLBrowserAdapter {
     if (archBlocked) throw new AppError('CUDA_ARCH', 'AutoDL 提示：“' + shown + '”。两次核对实例列表均无新实例，未产生实例；换主机也不会通过，已停止自动提交。请改选其他 GPU 型号或环境后再建任务',
       { notCreated: true });
     throw new AppError('SUBMIT_REJECTED', '平台拒绝创建：“' + shown + '”；两次核对实例列表均无新实例，未产生实例' + (account ? '。请处理账户问题后恢复任务' : '，继续监测'),
-      { notCreated: true, race: !account });
+      { notCreated: true, race: !account, stockChanged });
   }
   verifyIdentity(instance,t) {
     return instance && instance.region && t.config.regions.includes(instance.region)
@@ -1248,8 +1366,10 @@ export class AutoDLBrowserAdapter {
       return { receipt:{...t.operation.receipt,instanceId:candidates[0].id,evidence:'unique-new-instance-on-selected-host'},
         instance:{...candidates[0],gpuVerified:true}, lateIds: this.strays(t, instances, candidates[0].id) };
     }
-    if (t.operation.stage === 'accepted' && t.operation.receipt?.acceptedAt && candidates.length === 0 && Date.now() - t.operation.receipt.acceptedAt < 90000) {
-      return {pending:true,reason:'创建页面已返回，等待目标实例出现在平台列表；不会再次提交'};
+    if (t.operation.stage === 'accepted' && t.operation.receipt?.acceptedAt && candidates.length === 0) {
+      const delayed = Date.now() - t.operation.receipt.acceptedAt >= 90000;
+      return { pending: true, awaitingTarget: delayed, reason: delayed ? '目标实例尚未显示，继续自动核对，期间不会重复下单'
+        : '创建页面已返回，等待目标实例出现在平台列表；不会再次提交' };
     }
     return {ambiguous:true,reason: candidates.length === 1
       ? `发现一个新增且匹配的实例 ${candidates[0].id}；请核对后将此 ID 绑定到任务。此任务不会再次创建`
@@ -1259,14 +1379,18 @@ export class AutoDLBrowserAdapter {
   // 只绑定目标主机上唯一匹配的新实例。空列表可能来自平台延迟，不能据此再次付费。
   async reconcileUnclear(t) {
     const op = t.operation;
+    // 库存变更已明确，但第一次查列表中断。仍须两次完整读到无新增才允许恢复抢卡。
+    const stockChanged = op.stockChanged === true && op.noAutoBind === true && Array.isArray(op.baselineIds);
     // 从实际点击时算起（意图落盘到点击之间可能有十几秒）；旧记录没有点击时间时用意图时间。
-    if (Date.now() - (op.clickedAt || op.at) < 2 * 60000) return { pending: true, reason: '点击结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建' };
+    if (!stockChanged && Date.now() - (op.clickedAt || op.at) < 2 * 60000) return { pending: true, reason: '点击结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建' };
     const baseline = new Set(op.baselineIds || []);
     let rows = await this.instances(t.config.gpuModel);
     if (!rows.some(i => isNew(i, baseline))) { await sleep(this.rejectRecheckMs); rows = await this.instances(t.config.gpuModel); }
     const extra = rows.filter(i => isNew(i, baseline)).map(i => freshId(i, baseline)), mine = this.newTargets(rows, t);
-    if (!extra.length) return { ambiguous: true, reason: '两次核对都未发现新增实例，平台仍可能稍后创建。已保留本次提交，请到 AutoDL 核对' +
-      (t.config.raceBoot ? '；不会改为原机开机或再次克隆' : '；任务不会自动再次提交') };
+    if (!extra.length && stockChanged)
+      throw new AppError('SUBMIT_REJECTED', '平台提示 GPU 库存变更，已重新核对两次，均无新增实例', { notCreated: true, race: true, stockChanged: true });
+    if (!extra.length) return { pending: true, awaitingTarget: true,
+      reason: '暂未发现新增实例，已保留本次提交，继续自动核对。核对期间不会重复下单' };
     // 平台曾明确拒绝本次点击（noAutoBind）：之后出现的新实例不自动绑定，交给用户核对。
     if (mine.length === 1 && !op.noAutoBind) return { receipt: { acceptedAt: op.at, instanceId: mine[0].id, evidence: 'unique-new-instance-on-selected-host-after-unclear-click' },
       instance: { ...mine[0], gpuVerified: true }, lateIds: this.strays(t, rows, mine[0].id) };

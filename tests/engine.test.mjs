@@ -81,6 +81,14 @@ test('提交前重启清除intent并暂停，可恢复；不会误认为已点�
   assert.match(task.logs.at(-1).message,/任务已暂停，可恢复/);
   engine.control(task,'resume');await engine.tick();assert.equal(f.submissions,1);
 });
+test('抢卡日志把前面的扫描和命中后的确认耗时分开，排除点击后等平台回执的时间', async t => {
+  const f = fixture(t), { probe, prepare, submit } = f.adapter;
+  f.adapter.probe = async (...args) => { f.advance(2900); return probe.apply(f.adapter, args); };
+  f.adapter.prepare = async (...args) => { f.advance(360); return prepare.apply(f.adapter, args); };
+  f.adapter.submit = async (...args) => { f.advance(120); const receipt = await submit(...args); f.advance(3400); return receipt; };
+  await f.engine.tick();
+  assert.ok(f.task.logs.some(log => log.message.includes('本轮开始到点击 3.4 秒，命中候选到提交前 480 毫秒')));
+});
 test('点击后断线进入对账，重启和重复tick都不会再次创建',async t=>{
   const f=fixture(t);let clicks=0;f.adapter.submit=async(_t,_q,mark)=>{mark();clicks++;throw new AppError('NETWORK','隔离合成断线',{retryable:true});};
   await f.engine.tick();assert.equal(f.task.state,'verifying');assert.equal(f.task.operation.stage,'click_started');assert.equal(f.task.nextCheckAt,f.task.operation.at+120000);
@@ -346,12 +354,13 @@ test('拒单后读取列表时登录失效，进入人工核对仍保留禁止�
   await f.engine.tick();
   assert.equal(f.task.state,'reconciling');assert.equal(f.task.operation.noAutoBind,true);
 });
-test('自动核对时读取实例列表失败：30秒后再试，连续3次失败才交给用户；登录失效立即交给用户',async t=>{
+test('自动核对短暂断网每30秒重试，超时或登录失效保留记录，不重复提交',async t=>{
  const f=fixture(t);f.adapter.submit=async(task,q,mark)=>{mark();throw new AppError('SUBMIT_UNCLEAR','合成页面无结果');};
  f.adapter.reconcile=async()=>{throw new AppError('LIST_LOADING','合成列表加载中',{retryable:true});};
  await f.engine.tick();await f.due(120000);assert.equal(f.task.state,'verifying');assert.equal(f.task.operation.recheckFailures,1);assert.equal(f.task.nextCheckAt-f.clock(),30000);
  await f.due(30000);assert.equal(f.task.operation.recheckFailures,2);assert.equal(f.task.state,'verifying');
- await f.due(30000);assert.equal(f.task.state,'reconciling');assert.ok(f.store.data.notifications.some(n=>n.event==='ambiguous'));
+ await f.due(30000);assert.equal(f.task.state,'verifying');assert.equal(f.task.operation.recheckFailures,3);
+ await f.due(30*60000);assert.equal(f.task.state,'reconciling');assert.ok(f.store.data.notifications.some(n=>n.event==='ambiguous'));
  const g=fixture(t);g.adapter.submit=async(task,q,mark)=>{mark();throw new AppError('SUBMIT_UNCLEAR','合成页面无结果');};
  g.adapter.reconcile=async()=>{throw new AppError('LOGIN_REQUIRED','合成登录失效');};
  await g.engine.tick();await g.due(120000);assert.equal(g.task.state,'reconciling');assert.equal(g.task.operation.stage,'click_started');

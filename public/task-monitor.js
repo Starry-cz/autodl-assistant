@@ -78,13 +78,33 @@
     return '<div class="task-sample-chart" tabindex="0" aria-label="最近采样图，可横向滚动">' + svg + '</svg></div>';
   }
 
+  function bootStats(task) {
+    const stats = task.bootStats;
+    if (task.config.mode !== 'boot' || task.config.raceBoot || !Number.isFinite(stats?.startedAt) || !(stats.checks > 0)) return [];
+    const lines = [
+      '自 ' + time(stats.startedAt, true) + ' 起，原实例关机时检查 ' + number(stats.checks) + ' 次',
+      '列表显示充足 ' + number(stats.positive) + ' 次 · 明确缺卡 ' + number(stats.shortage) + ' 次 · 先充足后缺卡 ' + number(stats.lost) + ' 次',
+      '发起开机确认 ' + number(stats.confirms) + ' 次' + (stats.positive > 0 && Number.isFinite(stats.lastPositiveAt) ? ' · 上次显示充足 ' + time(stats.lastPositiveAt, true) : ''),
+    ];
+    // 统计起点以前可能有旧任务的读数。只按本段实际采样时间计算，不使用设置的检查间隔。
+    const samples = samplesOf(task).filter(sample => sample.kind === 'boot' && Number.isFinite(sample.at) && sample.at >= stats.startedAt);
+    if (samples.length > 1 && samples.at(-1).at > samples[0].at) {
+      const seconds = (samples.at(-1).at - samples[0].at) / (samples.length - 1) / 1000;
+      lines.push('最近 ' + samples.length + ' 次采样平均间隔 ' + seconds.toFixed(2) + ' 秒');
+    }
+    lines.push('同一轮可先显示充足再提示缺卡。两次采样之间也可能短暂有卡。');
+    return lines;
+  }
+
   function history(task) {
     const all = samplesOf(task), boot = task.config.mode === 'boot';
     const samples = task.config.raceBoot ? all.filter(item => item.kind === 'market') : all;
+    const stats = bootStats(task);
     // 常驻区域只保留趋势和读数；采样口径放入可聚焦的信息提示。
     return '<details class="task-monitor-history" data-monitor-history="' + esc(task.id) + '"><summary><span>' + (task.config.raceBoot ? '同区克隆库存趋势' : '库存趋势') + '</span><small>' + (samples.length ? samples.length + ' 次采样' : '未采样') + '</small></summary>'
       + '<div class="task-monitor-history-body"><div class="task-monitor-history-heading">' + summary(task)
       + '<button type="button" class="info-button" aria-label="采样范围说明" data-help="最近 60 次采样。' + (boot ? '纵轴表示原实例 GPU 是否充足。' : '实心点为完整读数，空心点为部分读数；未知或失败处不连线。') + '"><span aria-hidden="true">i</span></button></div>'
+      + (stats.length ? '<p class="dialog-note" data-boot-stats>' + stats.map(esc).join('<br>') + '</p>' : '')
       + chart(task, samples) + '</div></details>';
   }
 
@@ -105,10 +125,13 @@
     try {
       const result = await api('/api/tasks/' + encodeURIComponent(id) + '/logs');
       // 等待期间切账号或关闭旧任务详情时，不下载此前账号的响应。
-      if (owner !== appState.account?.identity?.ownerId || !appState.tasks.some(task => String(task.id) === id) || !document.getElementById('task-dialog').open || String(detailId) !== id) return;
-      const task = result.task;
-      const lines = ['AutoDL 任务日志', '任务：' + task.name, '任务 ID：' + task.id, '类型：' + taskModeLabel(appState.tasks.find(item => String(item.id) === id)), '状态：' + (STATES[task.state] || task.state),
-        '创建：' + time(task.createdAt, true), '更新：' + time(task.updatedAt, true), '本机最近最多 ' + result.limit + ' 条日志，本次导出 ' + result.logs.length + ' 条。', '',
+      const current = appState.tasks.find(task => String(task.id) === id);
+      if (owner !== appState.account?.identity?.ownerId || !current || !document.getElementById('task-dialog').open || String(detailId) !== id) return;
+      const task = result.task, stats = bootStats(current);
+      const lines = ['AutoDL 任务日志', '任务：' + task.name, '任务 ID：' + task.id, '类型：' + taskModeLabel(current), '状态：' + (STATES[task.state] || task.state),
+        '创建：' + time(task.createdAt, true), '更新：' + time(task.updatedAt, true),
+        ...(stats.length ? ['', '原实例监测统计（页面数据更新于 ' + time(current.updatedAt, true) + '）', ...stats, ''] : []),
+        '本机最近最多 ' + result.limit + ' 条日志，本次导出 ' + result.logs.length + ' 条。', '',
         ...result.logs.map(log => '[' + time(log.at, true) + '] [' + log.level + '] ' + log.message)];
       const url = URL.createObjectURL(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/plain;charset=utf-8' }));
       const link = document.createElement('a');

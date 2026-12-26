@@ -179,6 +179,30 @@ try {
   assert.equal(await bootHistory.locator('.task-sample-gap').count(), 1);
   assert.equal(await bootHistory.locator('.task-sample-line').count(), 0);
   assert.doesNotMatch(await bootHistory.innerText(), /[01]\s*张/);
+  const diagnostics = bootHistory.locator('[data-boot-stats]');
+  assert.equal(await diagnostics.count(), 0, '旧任务没有统计时不补造结果');
+  const startedAt = now - 8000;
+  app.store.patch(paused, { bootStats: { startedAt, checks: 1, positive: 1, shortage: 0, lost: 0, confirms: 0, lastPositiveAt: startedAt },
+    monitor: monitor([bootSample(startedAt - 30000, false), bootSample(startedAt, true)]) });
+  await page.evaluate(() => refresh());
+  await diagnostics.waitFor({ state: 'visible', timeout: 5000 });
+  assert.doesNotMatch(await diagnostics.innerText(), /平均间隔/, '统计开始前的采样不能混入实测间隔');
+  // 第二轮列表初读有卡，随后平台明确缺卡，图上只保留最终读数。
+  app.store.patch(paused, { bootStats: { startedAt, checks: 3, positive: 2, shortage: 2, lost: 1, confirms: 1, lastPositiveAt: startedAt + 2900 },
+    monitor: monitor([bootSample(startedAt - 30000, false), bootSample(startedAt, true),
+      bootSample(startedAt + 2900, false), bootSample(startedAt + 6400, false)]) });
+  await page.evaluate(() => refresh());
+  await page.waitForFunction(() => document.querySelector('[data-boot-stats]')?.textContent.includes('平均间隔'), null, { timeout: 5000 });
+  const statsText = await diagnostics.innerText();
+  for (const expected of ['关机时检查 3 次', '列表显示充足 2 次', '明确缺卡 2 次', '先充足后缺卡 1 次', '发起开机确认 1 次',
+    '最近 3 次采样平均间隔 3.20 秒', '两次采样之间', '上次显示充足']) assert.ok(statsText.includes(expected), statsText);
+  assert.equal(await card(paused).locator('[data-boot-stats]').count(), 0);
+  const bootDownload = page.waitForEvent('download');
+  await page.locator(`[data-export-logs="${paused.id}"]`).click();
+  const bootText = fs.readFileSync(await (await bootDownload).path(), 'utf8');
+  assert.match(bootText, /先充足后缺卡 1 次/); assert.match(bootText, /平均间隔 3\.20 秒/);
+  assert.equal(report.logRequests.length, 2);
+  report.checks.push('原实例详情和导出保留列表初读、平台缺卡与开机确认，实测间隔只用统计起点后的样本');
   await page.locator('#close-dialog').click();
   await page.locator('#toast').waitFor({ state: 'hidden' });
 

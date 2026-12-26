@@ -140,7 +140,8 @@ export function createApplication({ runtimeDir = process.env.AUTODL_RUNTIME_DIR 
   // 真实适配器提供账号身份；注入的离线测试适配器可独立测试原流程。
   const accountEnabled = typeof adapters.autodl.readIdentity === 'function';
   let identity = null, accountError = null;
-  const notifier = new Notifier(store,{canDeliver:n=>!accountEnabled || !!visibleIdentity() && store.tasks().some(t=>t.id===n.taskId&&t.ownerId===identity.ownerId)});
+  const notifier = new Notifier(store,{canDeliver:n=>!n.removed && (!accountEnabled || !!visibleIdentity()
+    && store.tasks().some(t=>t.id===n.taskId&&t.ownerId===identity.ownerId))});
   const engine = new Engine(store,adapters,notifier,{wallet,verifyOwner:accountEnabled?verifyTaskOwner:null});
   if(accountEnabled)adapters.autodl.verifyTaskOwner=verifyTaskOwner;
   let pricePreview = null;
@@ -544,8 +545,8 @@ export function createApplication({ runtimeDir = process.env.AUTODL_RUNTIME_DIR 
           const create = async () => {
             requireSession();
             checkRequest();
-            if(store.tasks().length>=500) fail('LIMIT','任务数量已达500，请备份状态并更换运行目录');
             checkTaskSlot(config, replaceTaskId);
+            if(store.tasks().filter(t=>t.removedAt==null).length>=500) fail('LIMIT','任务数量已达500，请先删除不再需要的任务');
             let rows;
             if (config.provider === 'autodl' && ['clone', 'boot'].includes(config.mode)) {
               rows=await readInstances(config.gpuModel);
@@ -612,10 +613,31 @@ export function createApplication({ runtimeDir = process.env.AUTODL_RUNTIME_DIR 
             return json(res,200,{...result,account:identity});
           } finally {engine.busy=false;engine.wake();}
         }
-        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck)$/);
+        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|delete|restore)$/);
         if(matched) {
-          const task=store.get(matched[1]);
+          const task=store.get(matched[1],{removed:matched[2]==='restore'});
           if(accountEnabled)assertTaskOwner(task,visibleIdentity());
+          if(matched[2] === 'restore') {
+            // 找回仅恢复记录，保留付费回执；必须再由用户选择继续核对。
+            store.patch(task, { removedAt:null, state:'paused' }, { level:'info', message:'已找回提交记录，保持暂停，未重新提交' });
+            return json(res,200,{ok:true,task});
+          }
+          if(matched[2] === 'delete') {
+            if(data.confirmed !== true) fail('CONFIRM','请先确认删除本地任务',{status:400});
+            const state=task.state, operation=task.operation;
+            const remove=()=>{
+              if(accountEnabled)assertTaskOwner(task,visibleIdentity());
+              if(task.state!==state || task.operation!==operation || installing || engine.stopping)
+                fail('TASK_CHANGED','任务状态已变化，请刷新后再删除',{status:409});
+              const retained=store.remove(task);
+              engine.abortPrechecks(task.id);engine.wake();
+              return retained;
+            };
+            // 尚未进入点击时立即中止，尤其不能在原机确认框前等锁放行开机。已点击则等核对交还锁。
+            const retained=operation && operation.stage!=='intent' && !['submitting','completed'].includes(state) && engine.busy
+              ? await browserWork(remove,{waitMs:browserWaitMs,verifyIdentity:false}) : remove();
+            return json(res,200,{ok:true,retained});
+          }
           if(matched[2] === 'attach') await engine.attach(task,data.instanceId);
           else if(matched[2] === 'recheck') {
             if(data.confirmed !== true) fail('CONFIRM','请先确认重新核对此次提交的实例列表',{status:400});
@@ -636,7 +658,7 @@ export function createApplication({ runtimeDir = process.env.AUTODL_RUNTIME_DIR 
             else await browserWork(async () => {
               const state = task.state, operation = task.operation;
               await verifyTaskOwner(task);
-              if (task.state !== state || task.operation !== operation)
+              if (task.removedAt != null || task.state !== state || task.operation !== operation)
                 fail('TASK_CHANGED','核验期间任务状态已变化，请刷新后再操作',{status:409});
               control();
             }, { verifyIdentity:false, verifyAfter:false });

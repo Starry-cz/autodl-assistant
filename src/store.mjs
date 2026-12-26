@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { fail } from './errors.mjs';
 import { SecretStorage } from './credentials.mjs';
 import { canReplaceTask, sameTaskResource } from './task-conflicts.mjs';
-import { carryRejections, activeCooldowns } from './host-cooldown.mjs';
+import { carryRejections, activeCooldowns, REJECTION_KEEP_MS } from './host-cooldown.mjs';
 import { emptyMonitor, MONITOR_SAMPLE_LIMIT } from './task-monitor.mjs';
 export class Store {
   constructor(dir, { clock = () => Date.now(), secretProtector } = {}) {
@@ -16,6 +16,8 @@ export class Store {
       try {
         this.data = JSON.parse(fs.readFileSync(this.file, 'utf8').replace(/^\uFEFF/, ''));
         if (this.data.version !== 1 || !Array.isArray(this.data.tasks) || !Array.isArray(this.data.notifications)) throw new Error('schema');
+        if (this.data.deletedReceipts?.some(r => !r || typeof r.instanceId !== 'string')
+          || this.data.deletedRejections?.some(r => !r?.config || !Number.isFinite(r.rejection?.at))) throw new Error('deleted');
         this.data.settings ||= {};
         if (typeof this.data.settings !== 'object' || Array.isArray(this.data.settings)) throw new Error('settings');
         const states = new Set(['queued','watching','preparing','submitting','verifying','paused','cancelled','expired','found','attention','reconciling','completed']);
@@ -23,6 +25,7 @@ export class Store {
           if (!t || typeof t.id !== 'string' || !t.config || !['demo','autodl'].includes(t.config.provider)
             || !states.has(t.state) || !Array.isArray(t.logs) || !Number.isFinite(t.deadlineAt) || !Number.isFinite(t.nextCheckAt)) throw new Error('task');
           if (t.operation && !['intent','click_started','accepted'].includes(t.operation.stage)) throw new Error('operation');
+          if (t.removedAt != null && (t.state !== 'cancelled' || !['click_started','accepted'].includes(t.operation?.stage))) throw new Error('removed');
         }
         if (this.data.notifications.some(n => !n || typeof n.key !== 'string' || !n.deliveries || typeof n.deliveries !== 'object')) throw new Error('notification');
       } catch { fail('STATE_CORRUPT', '任务状态文件损坏，已停止启动以防重复创建；请保留 .runtime/state.json 并核对 AutoDL 实例'); }
@@ -48,19 +51,74 @@ export class Store {
     if (changed) this.save();
   }
   save() {
+    if (this.data.deletedRejections?.length) {
+      const now = this.clock();
+      this.data.deletedRejections = this.data.deletedRejections.filter(r => now - r.rejection.at < REJECTION_KEEP_MS);
+    }
     const serialized = JSON.stringify(this.secretStorage.serialize(this.data), null, 2);
     const temp = `${this.file}.tmp`;
     const fd = fs.openSync(temp, 'w', 0o600);
     try { fs.writeFileSync(fd, serialized); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
-    fs.renameSync(temp, this.file);
+    // Windows 读者短暂占用文件时，只重试原子替换。保持写入同步，提交标记未落盘就不能点击。
+    for (let retry = 0; ; retry++) {
+      try { fs.renameSync(temp, this.file); break; }
+      catch (error) {
+        if (retry >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * 2 ** retry);
+      }
+    }
   }
   tasks() { return this.data.tasks; }
-  get(id) { const task = this.data.tasks.find(t => t.id === id); if (!task) fail('NOT_FOUND', '任务不存在', { status: 404 }); return task; }
+  get(id, { removed = false } = {}) {
+    const task = this.data.tasks.find(t => t.id === id && (t.removedAt != null) === removed);
+    if (!task) fail('NOT_FOUND', '任务不存在', { status: 404 });
+    return task;
+  }
+  remove(task) {
+    if (task.config.provider !== 'autodl') fail('PROVIDER_REMOVED', '旧版演练任务已停用', { status: 410 });
+    if (task.state === 'submitting') fail('BUSY', '正在提交，请等本次提交返回后再删除', { status: 409 });
+    if (this.get(task.id) !== task) fail('TASK_CHANGED', '任务已变化，请刷新后再试', { status: 409 });
+    const now = this.clock(), previous = this.data;
+    const retained = task.state !== 'completed' && ['click_started','accepted'].includes(task.operation?.stage);
+    // 已点击但未核对完的记录只移出队列。引擎仍能排除该次提交及其绑定的目标。
+    const stopped = { state: 'cancelled', removedAt: now, updatedAt: now, notifyEpoch: (task.notifyEpoch || 0) + 1 };
+    const tasks = retained ? previous.tasks.map(t => t === task ? { ...t, ...stopped } : t)
+      : previous.tasks.filter(t => t !== task);
+    const next = { ...previous, tasks, notifications: previous.notifications.filter(n => n.taskId !== task.id) };
+    // 已完成任务不保留任务正文，但其目标仍不能被同时执行的其他任务误认成本次新建。
+    const instanceId = task.operation?.receipt?.instanceId;
+    if (!retained && instanceId && !previous.deletedReceipts?.some(r => r.ownerId === task.ownerId && r.instanceId === instanceId))
+      next.deletedReceipts = [...(previous.deletedReceipts || []), { ownerId: task.ownerId, instanceId }];
+    // 删除再新建也要保留近期被拒绝的点击基线，防止延迟创建后又多租一台。
+    const recent = [...(previous.deletedRejections || [])];
+    if (!retained) {
+      const { provider, mode, sourceId, raceBoot, gpuModel, experimentSlot } = task.config;
+      for (const rejection of task.submitRejections || []) if (now - rejection.at < REJECTION_KEEP_MS
+        && !recent.some(r => r.ownerId === task.ownerId && r.rejection.operationId === rejection.operationId))
+        recent.push({ ownerId: task.ownerId, config: { provider, mode, sourceId, raceBoot, gpuModel, experimentSlot }, rejection });
+    }
+    if (recent.length) next.deletedRejections = recent;
+    this.data = next;
+    try { this.save(); }
+    catch (error) {
+      this.data = previous;
+      if (!['queued','watching','preparing','verifying'].includes(task.state)) throw error;
+      task.state = 'paused';
+      throw new Error('未能删除任务，当前进程已暂停检查。重启可能恢复旧状态，请检查磁盘空间及写入权限。', { cause: error });
+    }
+    // 旧一轮的异步检查持有原对象。标为停止并更新轮次，使迟到的结果不能继续点击或发出通知。
+    Object.assign(task, stopped);
+    // 发送中的通知也可能持有旧对象，等当前渠道返回后不能继续把这条消息发往下一个渠道。
+    for (const n of previous.notifications) if (n.taskId === task.id) n.removed = true;
+    return retained;
+  }
   create(config, { balanceCheck = null, replaces = null, ownerId = null } = {}) {
     if (replaces && (!this.data.tasks.includes(replaces) || !canReplaceTask(replaces) || !sameTaskResource(replaces, config)))
       fail('TASK_CHANGED', '旧任务状态已变化，请重新检查后再重建', { status: 409 });
     const now = this.clock(), previous = replaces ? { ...replaces } : null;
+    const prior = (this.data.deletedRejections || []).filter(r => r.ownerId === (ownerId || undefined)
+      && now - r.rejection.at < REJECTION_KEEP_MS && sameTaskResource(r, config)).map(r => r.rejection);
     const task = {
       id: randomUUID(), config, state: 'queued', createdAt: now, updatedAt: now,
       // 账号归属与任务一次落盘，切换账号后不会误用另一账号的任务。
@@ -70,7 +128,8 @@ export class Store {
       monitor: emptyMonitor(),
       ...(balanceCheck ? { balanceCheck } : {}), ...(replaces ? { replacesTaskId: replaces.id } : {}),
       // 重建任务沿用旧任务未过期的拒绝证据与暂不选择的主机，延迟创建保护不会因重建而失效。
-      ...(replaces ? { submitRejections: carryRejections(replaces, now), hostCooldowns: activeCooldowns(replaces.hostCooldowns, now) } : {}),
+      ...(replaces ? { submitRejections: carryRejections(replaces, now), hostCooldowns: activeCooldowns(replaces.hostCooldowns, now) }
+        : prior.length ? { submitRejections: prior.slice(-5) } : {}),
     };
     if (replaces) Object.assign(replaces, {
       state: 'cancelled', updatedAt: now, replacedBy: task.id,
@@ -86,7 +145,9 @@ export class Store {
     }
     return task;
   }
-  patch(task, patch) {
+  patch(task, patch, log = null) {
+    // 同一步产生的状态和日志一次持久化。付费意图与点击边界仍各自独立写盘。
+    if (log) patch = { ...patch, logs: [...task.logs.slice(-199), { at: this.clock(), ...log }] };
     const previous = { ...task };
     Object.assign(task, patch, { updatedAt: this.clock() });
     try { this.save(); }
@@ -106,10 +167,10 @@ export class Store {
     }
   }
   log(task, level, message, details) {
-    const entry = { at: this.clock(), level, message, ...(details ? { details } : {}) };
-    this.patch(task, { logs: [...task.logs.slice(-199), entry] });
+    this.patch(task, {}, { level, message, ...(details ? { details } : {}) });
   }
   enqueueNotification(task, event, message) {
+    if (task.removedAt != null) return;
     const at = this.clock();
     const key = `${task.id}:${task.notifyEpoch || 0}:${event}` + (event === 'waiting' ? ':' + at : '');
     if (this.data.notifications.some(n => n.key === key)) return;
@@ -140,7 +201,8 @@ export class Store {
     }
     return {
       notificationSettingsRevision: this.data.notificationSettingsRevision ?? 0,
-      tasks: tasks.map(t => ({ ...t, logs: t.logs.slice(-80) })),
+      tasks: tasks.filter(t => t.removedAt == null).map(t => ({ ...t, logs: t.logs.slice(-80) })),
+      removedSubmissions: tasks.filter(t => t.removedAt != null).map(t => ({ id: t.id, name: t.config.name, mode: t.config.mode })),
       notifications: notifications.slice(-100).reverse().map(n => ({ ...n })),
       settings: { waitReminderHours: 1, ...this.data.settings,
         webhookUrl: this.data.settings.webhookUrl ? '***' : '',

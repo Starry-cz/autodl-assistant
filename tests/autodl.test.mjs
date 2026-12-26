@@ -21,15 +21,15 @@ test('点击结果不明：点击2分钟内等待；之后唯一匹配才绑定�
   t.operation.at=Date.now()-3*60000;
   const bound=await a.reconcile(t);assert.equal(bound.receipt.instanceId,'synthetic-newtarget');assert.equal(bound.instance.gpuVerified,true);assert.equal(bound.receipt.acceptedAt,t.operation.at);
   let reads=0;a.instances=async()=>{reads++;return [];};const absent=await a.reconcile(t);
-  assert.equal(absent.ambiguous,true);assert.equal(absent.notCreated,undefined);assert.match(absent.reason,/保留本次提交/);assert.equal(reads,2);
+  assert.equal(absent.pending,true);assert.equal(absent.awaitingTarget,true);assert.equal(absent.notCreated,undefined);assert.match(absent.reason,/保留本次提交/);assert.equal(reads,2);
   a.instances=async()=>[instance(),instance({id:'synthetic-newsecond'})];assert.equal((await a.reconcile(t)).ambiguous,true);
   a.instances=async()=>[instance({id:'synthetic-otherhost',hostNumber:'合成923机'})];const other=await a.reconcile(t);assert.equal(other.ambiguous,true);assert.match(other.reason,/synthetic-otherhost/);
 });
 test('多个匹配候选不能猜测绑定',async()=>{
   const a=adapter(),t=makeTask();a.instances=async()=>[instance(),instance({id:'synthetic-newsecond'})];assert.equal((await a.reconcile(t)).ambiguous,true);
 });
-test('受理后列表有短暂延迟可等候，超过窗口需人工处理',async()=>{
-  const a=adapter(),t=makeTask();a.instances=async()=>[];assert.equal((await a.reconcile(t)).pending,true);t.operation.receipt.acceptedAt-=91000;assert.equal((await a.reconcile(t)).ambiguous,true);
+test('受理后列表延迟先正常等待，超过 90 秒仍可自动核对',async()=>{
+  const a=adapter(),t=makeTask();a.instances=async()=>[];assert.equal((await a.reconcile(t)).pending,true);t.operation.receipt.acceptedAt-=91000;assert.equal((await a.reconcile(t)).awaitingTarget,true);
 });
 test('已绑定实例先精确核验，型号不符不算完成',async()=>{
   const a=adapter(),t=makeTask();t.operation.receipt.instanceId='synthetic-newtarget';a.instances=async()=>[instance({gpuModel:'RTX 4090D'})];assert.equal((await a.reconcile(t)).ambiguous,true);

@@ -81,6 +81,17 @@ test('提交前开机监测按轮次起点调度，读取耗时不额外叠加�
   }
 });
 
+test('单任务开机将身份核验计入检查间隔，长轮次不补发检查', async t => {
+  for (const readMs of [1200, 3200]) {
+    const f = bootFixture(t, { pollSeconds: 3 }), start = f.clock();
+    f.engine.verifyOwner = async () => f.advance(800);
+    f.adapter.inspectBoot = async () => { f.advance(readMs); return source({ gpuAvailable: false }); };
+    await f.engine.tick();
+    assert.equal(f.task.nextCheckAt, Math.max(start + 3000, f.clock()));
+    assert.equal(f.task.attempts, 1);
+  }
+});
+
 test('开机读取错误仍按完成时间退避，已提交回执仍只读核对并保留原等待间隔', async t => {
   const failed = bootFixture(t, { pollSeconds: 10 });
   failed.adapter.inspectBoot = async () => {
@@ -192,12 +203,13 @@ test('DOM区分无卡状态与无卡模式开机菜单，并保留未知库存',
 const stockNotice = '该主机空闲GPU不足 实例GPU需求数量：1 卡 主机GPU空闲数量：0 卡 您可以： 1. (推荐)克隆实例 2. 无卡模式开机 3. 等待GPU释放 提示：按量计费实例在关机后会释放GPU给其他用户租用，如果想一直占有GPU，可选择变更计费方式为包年包月';
 
 function adapterPage({ before = null, message = null, afterText = '开机中', confirmError = null } = {}) {
-  let marked = false, confirmed = false;
-  const button = click => ({ count: async () => 1, isEnabled: async () => true, click });
+  let marked = false, confirmed = false, opened = false;
+  const button = click => ({ count: async () => 1, isEnabled: async () => true, click,
+    elementHandles() { return [this]; }, isVisible: async () => true, dispose: async () => {} });
   const confirm = button(async () => { assert.equal(marked, true); confirmed = true; if (confirmError) throw confirmError; });
-  const dialog = { filter() { return this; }, count: async () => before ? 0 : 1,
+  const dialog = { filter() { return this; }, count: async () => before || !opened ? 0 : 1,
     getByRole: (_role, { name }) => { assert.equal(name, '确定'); return confirm; } };
-  const row = { getByRole: (_role, { name }) => { assert.equal(name, '开机'); return button(async () => {}); },
+  const row = { getByRole: (_role, { name }) => { assert.equal(name, '开机'); return button(async () => { opened = true; }); },
     evaluateAll: async () => [{ text: '北京B区\nsynthetic-source\nRTX 4090 * 1卡\n' + afterText, instanceId: 'synthetic-source', identityColumn: 0 }] };
   const adapter = Object.create(AutoDLBrowserAdapter.prototype);
   adapter.findInstanceRow = async () => ({ row, info: source() });
@@ -205,11 +217,36 @@ function adapterPage({ before = null, message = null, afterText = '开机中', c
   adapter.markClickSignals = async () => {};
   adapter.clickSignals = async () => before || { toasts: confirmed && message ? [message] : [], dialogs: [] };
   const task = { config: normalizeConfig({ mode: 'boot', sourceId: 'synthetic-source', gpuModel: 'RTX 4090', regions: ['北京B区'] }) };
-  return { adapter, task, mark: () => { marked = true; }, get confirmed() { return confirmed; } };
+  return { adapter, task, confirm, dialog, mark: () => { marked = true; }, get confirmed() { return confirmed; } };
 }
 
 test('浏览器适配器只点击开机确认，付费按钮前调用mark', async () => {
   const f = adapterPage(); assert.deepEqual(await f.adapter.boot(f.task, f.mark), {}); assert.equal(f.confirmed, true);
+});
+
+test('确认框出现后并行核验账号与按钮，核验中迟到的缺卡提示阻止付费', async () => {
+  const f = adapterPage(), owner = gate(), controls = gate(), release = gate();
+  let late = false;
+  f.adapter.verifyTaskOwner = async () => { owner.resolve(); await release.promise; late = true; };
+  f.confirm.isEnabled = async () => { controls.resolve(); await release.promise; return true; };
+  f.adapter.clickSignals = async () => ({ toasts: late ? [stockNotice] : [], dialogs: [] });
+  const result = f.adapter.boot(f.task, () => assert.fail('核验完成前或缺卡时都不可确认'));
+  const timeout = setTimeout(() => release.resolve(), 1500);
+  try {
+    await Promise.all([owner.promise, controls.promise]);
+    assert.equal(late, false); assert.equal(f.confirmed, false);
+  } finally { clearTimeout(timeout); release.resolve(); }
+  assert.equal((await result).noStock, true);
+  assert.equal(f.confirmed, false);
+});
+
+test('残留确认框不能被当成本轮结果，按钮重复不能确认', async () => {
+  const f = adapterPage();
+  f.dialog.count = async () => 1;
+  await assert.rejects(f.adapter.boot(f.task, () => assert.fail('旧确认框不能提交')), { code: 'BOOT_CONFIRM' });
+  const g = adapterPage();
+  g.confirm.elementHandles = () => [g.confirm, g.confirm];
+  await assert.rejects(g.adapter.boot(g.task, () => assert.fail('重复按钮不能提交')), { code: 'BOOT_CONFIRM' });
 });
 
 test('开机确认前连续缺卡仍按原间隔静默监测，恢复库存后只提交一次', async t => {
@@ -243,6 +280,49 @@ test('开机确认前连续缺卡仍按原间隔静默监测，恢复库存后�
   assert.equal(clicks, 1); assert.equal(f.submissions, 0);
 });
 
+test('原机按轮统计最初读数、明确缺卡和开机确认，重启延续，手动恢复重新计数', async t => {
+  const f = bootFixture(t), start = f.clock();
+  f.adapter.current = source({ gpuAvailable: false });
+  await f.engine.tick();
+  f.adapter.current = source({ gpuAvailable: null });
+  f.adapter.boot = async () => ({ noStock: true, message: stockNotice });
+  await f.due();
+  f.adapter.current = source();
+  await f.due();
+  assert.deepEqual(f.task.bootStats, { startedAt: start, checks: 3, positive: 1, shortage: 3, lost: 1, confirms: 0, lastPositiveAt: f.clock() });
+  const recovered = new Engine(f.store, { autodl: f.adapter }, f.notifier, { clock: f.clock, random: () => 0 });
+  t.after(() => recovered.stop());
+  f.adapter.boot = async (_t, mark) => { mark(); return { noStock: true, message: stockNotice }; };
+  await recovered.tick();
+  assert.equal(f.task.bootStats.checks, 4); assert.equal(f.task.bootStats.shortage, 4);
+  assert.equal(f.task.bootStats.lost, 2); assert.equal(f.task.bootStats.confirms, 1);
+  recovered.control(f.task, 'pause'); recovered.control(f.task, 'resume');
+  assert.ok(!f.task.bootStats);
+  f.adapter.boot = async (_t, mark) => { mark(); return {}; };
+  await recovered.tick(); f.advance(30000); await recovered.tick();
+  assert.equal(f.task.bootStats.checks, 1); assert.equal(f.task.bootStats.confirms, 1);
+  assert.equal(f.task.bootStats.shortage, 0); assert.equal(f.task.state, 'verifying');
+});
+
+test('同一轮只导航一次，开机前仍实时复读目标，下一轮重新导航', async t => {
+  const f = bootFixture(t);
+  const { adapter } = adapterPage({ before: { toasts: [stockNotice], dialogs: [] } });
+  let loads = 0, reads = 0;
+  const find = adapter.findInstanceRow;
+  adapter.findInstanceRow = async () => { loads++; return find(); };
+  adapter.page.url = () => 'https://www.autodl.com/console/instance/list';
+  adapter.checkPage = async () => {};
+  adapter.readInstanceRow = async () => { reads++; return source({ gpuAvailable: null }); };
+  f.engine.adapters.autodl = adapter;
+  await f.engine.tick(); await f.due();
+  assert.equal(loads, 2); assert.equal(reads, 2);
+  assert.equal(f.task.state, 'watching');
+  adapter.readInstanceRow = async () => source({ gpuCount: 2 });
+  await f.due();
+  assert.equal(f.task.state, 'attention'); assert.equal(f.task.operation, null);
+  assert.equal(f.task.bootStats.confirms, 0);
+});
+
 test('开机确认前的账户或未知提示不能按缺卡重试', async () => {
   for (const before of [
     { toasts: [], dialogs: ['余额不足，无法开机'] },
@@ -255,6 +335,16 @@ test('开机确认前的账户或未知提示不能按缺卡重试', async () =>
     await assert.rejects(f.adapter.boot(f.task, () => assert.fail('不能提交')), { code: 'BOOT_CONFIRM' });
     assert.equal(f.confirmed, false);
   }
+});
+
+test('开机前后明确要求刷新重选时继续等原机，冲突信号不能认定缺卡', async () => {
+  const message = 'GPU库存发生变更，请刷新后重新选择';
+  const f = adapterPage({ before: { toasts: [message], dialogs: [] } });
+  assert.equal((await f.adapter.boot(f.task, () => assert.fail('缺卡时不能确认'))).noStock, true);
+  const g = adapterPage({ message });
+  assert.equal((await g.adapter.boot(g.task, g.mark)).noStock, true);
+  const h = adapterPage({ before: { toasts: [message], dialogs: [], others: ['开机中'] } });
+  await assert.rejects(h.adapter.boot(h.task, () => assert.fail('不能确认')), { code: 'BOOT_CONFIRM' });
 });
 
 test('浏览器适配器把明确GPU不足与其它拒绝区分开', async () => {

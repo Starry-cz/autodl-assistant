@@ -451,6 +451,19 @@ test('HTTP 完整实例列表才认领旧完成任务，精确目标 ID 保留�
   assert.equal(saved.tasks.find(task => task.id === exact.id).ownerId, ACCOUNT_A.ownerId);
 });
 
+test('已移除提交只能由原账号找回，不泄露其他账号的提交记录', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const task = f.seedTask({ ownerId:ACCOUNT_A.ownerId, state:'attention', operation:{ stage:'click_started', at:Date.now() } });
+  const route = '/api/tasks/' + task.id;
+  assert.equal((await f.request(route+'/delete', { confirmed:true })).status, 200);
+  assert.equal((await f.state()).removedSubmissions.length, 1);
+  await f.connect(ACCOUNT_B);
+  assert.deepEqual((await f.state()).removedSubmissions, []);
+  assert.equal((await f.request(route+'/restore', {})).body.error, 'ACCOUNT_MISMATCH');
+  await f.connect(ACCOUNT_A);
+  assert.equal((await f.request(route+'/restore', {})).body.task.state, 'paused');
+});
 test('HTTP 跨账号任务命令和替换请求拒绝，不能返回或修改 A 任务', async t => {
   const f = await fixture(t);
   await f.connect();
@@ -458,7 +471,7 @@ test('HTTP 跨账号任务命令和替换请求拒绝，不能返回或修改 A 
   const legacy = f.seedTask({ state: 'paused' });
   await f.connect(ACCOUNT_B);
   const original = structuredClone(taskA);
-  for (const command of ['pause', 'resume', 'cancel', 'attach', 'verify-data', 'recheck']) {
+  for (const command of ['pause', 'resume', 'cancel', 'attach', 'verify-data', 'recheck', 'delete']) {
     const result = await f.request(`/api/tasks/${taskA.id}/${command}`, { instanceId: OBSERVATORY_INSTANCE_ID, confirmed: true });
     assert.equal(result.status, 409, command);
     assert.equal(result.body.error, 'ACCOUNT_MISMATCH');

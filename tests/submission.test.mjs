@@ -5,10 +5,10 @@ import { normalizeConfig } from '../src/config.mjs';
 import { fakeCheckbox, fakeLabels } from './fixtures/fake-checkbox.mjs';
 
 // 用于验证提交前的守卫与点击边界，所有页面/按钮均为内存替身，无浏览器或网络。
-function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', copyDataDisk = true} = {}) {
+function submission({mode = 'create', raceBoot = false, extraDiskGB = 0, gpuModel = 'RTX 4090', copyDataDisk = true} = {}) {
   const config = normalizeConfig({provider:'autodl',gpuModel,mode,action:'execute',paidConsent:true,
     sourceId: mode === 'clone' ? 'synthetic-source' : '', imagePath:['PyTorch','2.1.0','3.10(ubuntu22.04)','12.1'],
-    maxGpuHourly:3,maxTotalHourly:4,maxStorageDaily:5,extraDiskGB,copyDataDisk});
+    ...(raceBoot ? {raceBoot,pricePolicy:'official'} : {maxGpuHourly:3,maxTotalHourly:4,maxStorageDaily:5}),extraDiskGB,copyDataDisk});
   const host = {id:'synthetic-host01',number:'922机',region:'北京B区',gpuModel,available:2,
     driver:'synthetic-driver',maxCuda:'12.8',price:1.98,expandableGB:1000,disabled:false};
   const image = config.imagePath.join(' / ');
@@ -109,6 +109,31 @@ test('费用授权、报价时效和禁用按钮均在点击前拒绝', async ()
   const disabled=submission();disabled.view.submitEnabled=false;
   await assert.rejects(disabled.submit,error=>error.code==='RESOURCE_GONE'&&error.retryable);assert.deepEqual(disabled.view.events,[]);
 });
+test('账号复核期间的库存、价格、卡数与扩容变化必须在标记和点击前拦截', async () => {
+  for (const change of [
+    s => { s.host.available = 0; },
+    s => { s.view.hourly = 2; },
+    s => { s.view.checked.set('1', false); },
+    s => { s.view.extraDiskGB = 50; },
+  ]) {
+    const s = submission({ mode: 'clone', extraDiskGB: 200 });
+    s.adapter.prepared.sourceCheckedAt = Date.now();
+    s.adapter.verifyTaskOwner = async () => { change(s); };
+    await assert.rejects(s.submit, e => ['QUOTE_CHANGED', 'GPU_COUNT', 'DISK_CHANGED'].includes(e.code));
+    assert.deepEqual(s.view.events, []);
+  }
+});
+
+test('新租与克隆均在账号复核后只读一次最终主机，按钮只点击一次', async () => {
+  for (const mode of ['create', 'clone']) {
+    const s = submission({ mode }), read = s.adapter.readHosts;
+    s.adapter.verifyTaskOwner = async () => { s.view.events.push('owner'); };
+    s.adapter.readHosts = async (...args) => { s.view.events.push('read'); return read(...args); };
+    await s.submit();
+    assert.deepEqual(s.view.events, ['owner', 'read', 'mark', 'click']);
+  }
+});
+
 test('合成正常提交先持久化mark再点击，并绑定唯一新增目标', async () => {
   const s=submission();const receipt=await s.submit();
   assert.deepEqual(s.view.events,['mark','click']);assert.equal(receipt.instanceId,'synthetic-newtarget');assert.equal(s.adapter.prepared,null);
@@ -163,6 +188,64 @@ test('新租与克隆提交后的明确缺卡提示仍须两次核对没有新�
     await assert.rejects(s.submit, e => e.code === 'SUBMIT_REJECTED' && e.notCreated && e.race);
     assert.deepEqual(s.view.events, ['mark', 'click', 'list', 'list']);
   }
+});
+
+const inventoryChanged = 'GPU库存发生变更，请刷新后重新选择';
+test('新租、克隆和组合任务命中库存变更提示，两次确认无新增实例后按竞争失败处理', async () => {
+  for (const config of [{mode:'create'}, {mode:'clone'}, {mode:'clone', raceBoot:true}]) {
+    for (const [kind, text] of [['toast', inventoryChanged], ['dialog', '错误：GPU 库存发生变更, 请刷新后重新选择。']]) {
+      const s = submission(config);
+      s.view.afterClick = kind; s.view[kind] = text;
+      await assert.rejects(s.submit, e => e.code === 'SUBMIT_REJECTED' && e.notCreated && e.race && e.stockChanged && e.message.includes(text));
+      assert.deepEqual(s.view.events, ['mark', 'click', 'list', 'list']);
+    }
+  }
+});
+test('库存变更后读取列表失败，保留拒单证据，登录问题不自动重试', async () => {
+  for (const code of ['LIST_CHANGED', 'LOGIN_REQUIRED', 'ACCOUNT_IDENTITY']) {
+    const s = submission({mode:'clone', raceBoot:true});
+    s.view.afterClick = 'toast'; s.view.toast = inventoryChanged;
+    s.adapter.instances = async () => { throw Object.assign(new Error('合成列表异常'), {code}); };
+    await assert.rejects(s.submit, e => e.code === code && e.noAutoBind && !e.notCreated && !!e.stockChanged === (code === 'LIST_CHANGED'));
+    assert.deepEqual(s.view.events, ['mark', 'click']);
+  }
+});
+test('库存变更出现条件描述、成功、排队、验证等矛盾信号，不自动再创建', async () => {
+  for (const signals of [
+    { dialogs: ['若' + inventoryChanged], toasts: [] },
+    { dialogs: [], toasts: [inventoryChanged + '，当前请求已受理'] },
+    { dialogs: ['请完成人工验证'], toasts: [inventoryChanged] },
+    { dialogs: [], toasts: [inventoryChanged], others: ['el-message--success：创建成功'] },
+  ]) {
+    const s = submission({mode:'clone', raceBoot:true}); s.view.afterClick = 'none';
+    s.adapter.clickSignals = async () => signals;
+    await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && !e.notCreated);
+    assert.deepEqual(s.view.events, ['mark', 'click']);
+  }
+});
+test('库存变更后观察期内出现成功提示或回到实例列表，不能按缺卡重提', async () => {
+  for (const navigated of [true, false]) {
+    const s = submission({mode:'clone', raceBoot:true});
+    s.view.afterClick = 'none';
+    let reads = 0;
+    s.adapter.clickSignals = async () => {
+      if (++reads === 1) return { dialogs: [inventoryChanged], toasts: [] };
+      if (navigated) s.view.url = 'https://www.autodl.com/console/instance/list';
+      return { dialogs: [], toasts: [], others: ['el-message--success：创建成功'] };
+    };
+    if (navigated) assert.equal((await s.submit()).instanceId, 'synthetic-newtarget');
+    else await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && !e.notCreated);
+    assert.deepEqual(s.view.events, ['mark', 'click']);
+  }
+});
+test('库存变更后第二次核对发现迟到实例，保留组合任务提交记录且不认领', async () => {
+  const s = submission({mode:'clone', raceBoot:true});
+  s.view.afterClick = 'toast'; s.view.toast = inventoryChanged;
+  let checks = 0;
+  s.adapter.instances = async () => ++checks === 1 ? [] : [{id:'synthetic-late'}];
+  await assert.rejects(s.submit, e => e.code === 'SUBMIT_UNCLEAR' && e.noAutoBind === true && !e.notCreated && !e.stockChanged);
+  assert.equal(checks, 2);
+  assert.deepEqual(s.view.events, ['mark', 'click']);
 });
 
 test('缺卡相关的条件说明、等待中的请求和出现新实例的回执都不得自动重提', async () => {
