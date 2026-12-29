@@ -57,6 +57,14 @@ try {
     at: now - (200 - index) * 1000, level: index % 17 === 0 ? 'warn' : 'info',
     message: `合成日志${String(index + 1).padStart(3, '0')}：<标签> & "引号"${index === 0 ? '\n第二行完整保留' : ''}`,
   })) });
+  const scan = '完整翻页检查：RTX 5090 × 1，北京B区（2 页，已到末页），共读取 20 台主机，用时 16.3 秒（打开页面 12.5、筛选 0.0、读列表 3.8）';
+  const combo = seed('原机或同区克隆 · RTX 5090', { mode: 'clone', raceBoot: true, gpuModel: 'RTX 5090', gpuCount: 1,
+    action: 'execute', paidConsent: true, pollSeconds: 3, scanScope: 'first-page', fullScanSeconds: 20, pricePolicy: 'official',
+    maxGpuHourly: null, maxTotalHourly: null, maxStorageDaily: null }, {
+    attempts: 26, source: { sourceCuda: '12.8' }, lastScan: { summary: scan }, logs: [{ at: now, level: 'info', message: scan }],
+    monitor: monitor([bootSample(now - 5000, null), sample(now, { available: 0, knownAvailable: 0, total: 160 })], true),
+  });
+  app.engine.setSchedulingMode('parallel', 2);
   const initialTaskCount = app.store.tasks().length;
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const base = 'http://127.0.0.1:' + app.server.address().port;
@@ -97,8 +105,23 @@ try {
   }
   for (const task of [partial, checking]) {
     const latest = await card(task).locator('[data-monitor-latest]').innerText();
-    assert.match(latest, /已读范围/); assert.match(latest, /3/); assert.doesNotMatch(latest, /总数|总量/);
+    assert.match(latest, /仅首页/); assert.match(latest, /3/); assert.doesNotMatch(latest, /总数|总量/);
   }
+  const queueText = await card(combo).innerText();
+  assert.doesNotMatch(queueText, /完整翻页检查|打开页面|更新于/);
+  assert.equal(queueText.match(/RTX 5090/g)?.length, 1);
+  for (const text of ['CUDA 12.8', 'GPU 待确认', '空闲 0 / 160 张', '已查全部', '已查 26 次', '间隔 3 秒', '约每 20 秒翻页']) assert.ok(queueText.includes(text), queueText);
+  await card(combo).locator('[data-detail]').click();
+  assert.ok((await page.locator('#detail-content .log-list').innerText()).includes(scan));
+  await page.locator('#close-dialog').click();
+  app.store.patch(combo, { lastError: '库存读取暂时失败，请检查网络' });
+  await page.evaluate(() => refresh());
+  await card(combo).locator('.task-progress.error').waitFor();
+  assert.match(await card(combo).innerText(), /库存读取暂时失败/);
+  app.store.patch(combo, { lastError: null, config: { ...combo.config, fullScanSeconds: 10 } });
+  await page.evaluate(() => refresh());
+  await card(combo).getByText('约每 10 秒翻页').waitFor();
+  report.checks.push('组合任务保留原机状态、同区库存、实际配置与错误，长扫描说明仅显示在详情日志');
   report.checks.push('状态与库存语义：checking / paused / found / completed；boot 只有充足、 不足、待确认；create 和 clone 的不完整读数标注已读范围');
 
   // 使用真实 nextCheckAt 和真实秒钟，跨越一次 /state 轮询；倒计时本身不能替换任务卡或移动焦点。
@@ -206,7 +229,7 @@ try {
   await page.locator('#close-dialog').click();
   await page.locator('#toast').waitFor({ state: 'hidden' });
 
-  for (const width of [1440, 390, 320]) {
+  for (const width of [1440, 1160, 390, 320]) {
     await page.setViewportSize({ width, height: 1080 });
     await page.locator('[data-view=dashboard]').click(); await page.evaluate(() => window.scrollTo(0, 0));
     const geometry = await page.evaluate(() => {
@@ -218,6 +241,15 @@ try {
     assert.ok(geometry.cards.every(item => item.content <= item.width + 1), JSON.stringify(geometry));
     if (width === 1440) { assert.equal(geometry.sameRow, true); assert.ok(geometry.bottomDifference <= 2, JSON.stringify(geometry)); }
     report.layouts.push({ page: 'dashboard', ...geometry });
+    const compact = await card(combo).evaluate(node => {
+      const stats = node.querySelector('.task-bottom small').getBoundingClientRect(), actions = node.querySelector('.task-buttons').getBoundingClientRect();
+      return { separate: stats.right <= actions.left || stats.bottom <= actions.top, height: node.getBoundingClientRect().height };
+    });
+    assert.ok(compact.separate, JSON.stringify({ width, compact }));
+    if (width === 1440 || width === 390) {
+      const screenshot = path.join(output, `task-compact-${width}.png`);
+      await card(combo).screenshot({ path: screenshot, animations: 'disabled' }); report.screenshots.push(screenshot);
+    }
     await card(primary).scrollIntoViewIfNeeded();
     if (width !== 320) {
       const screenshot = path.join(output, `task-monitor-queue-${width}.png`);

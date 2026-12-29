@@ -8,18 +8,45 @@ import { validateCloneSource, validateBootSource } from '../instances.mjs';
 import { IMAGE_LEVELS, normalizeImagePrefix, imageLabel, imageCuda, exactImagePath } from '../images.mjs';
 import { readAutodlObservatory } from './autodl-observatory.mjs';
 import { readAutodlIdentity } from './autodl-account.mjs';
-import { catalogRegionHasNoStock, readGpuCatalogApi, readTaskGpuCatalogApi, readMarketHostsApi } from './autodl-inventory.mjs';
+import { catalogRegionStock, readGpuCatalogApi, readTaskGpuCatalogApi, readMarketHostsApi } from './autodl-inventory.mjs';
 import { resolveBrowserLaunchOptions } from '../browser.mjs';
 import { IsolatedTaskPrechecks, sourceFromApi } from './autodl-precheck.mjs';
 const BASE = 'https://www.autodl.com';
 const LIST = `${BASE}/console/instance/list`;
+const clonePageKey = t => [t.id, t.config.sourceId, wantsDataDisk(t.config)].join('|');
 const escaped = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const ALL_OPTION = /^全部(?:\s*[(（]\s*\d+\s*\/\s*\d+\s*[)）])?$/;
+// 只缩短原机轮询的加载等待。当前文档的实例查询已完成、遮罩已退、目标行可读才放行。
+// 返回值只用于检查重排，后面仍按身份列、规格和账号独立复核，不能拿它决定开机。
+function bootListReady(id) {
+  const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  if (location.origin !== 'https://www.autodl.com' || location.pathname !== '/console/instance/list'
+    || [...document.querySelectorAll('.el-loading-mask, [aria-busy="true"]')].some(visible)) return false;
+  if (!performance.getEntriesByType('resource').some(r => r.responseEnd > 0 && r.responseStatus === 200
+    && ['fetch','xmlhttprequest'].includes(r.initiatorType)
+    && /^https:\/\/www\.autodl\.com\/api\/v1\/(?:sub_user\/)?instance(?:\?|$)/.test(r.name))) return false;
+  const keys = [...document.querySelectorAll('.el-table tbody tr td div[style*="pointer"]')]
+    .filter(e => visible(e) && !e.childElementCount && e.innerText.trim() === id);
+  const row = keys.length === 1 && keys[0].closest('tr');
+  return row && /已关机|已开机|开机中|运行中/.test(row.innerText) && row.innerText;
+}
+// 只更新了页码、短暂清空、或加载遮罩仍在时，都不能确认已读到新一页。
+function hostTableReady({ previous, clone }) {
+  if ([...document.querySelectorAll('.el-loading-mask')].some(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')) return false;
+  if (clone && (location.pathname !== '/cloneInstance' || !document.querySelector('label.el-checkbox')
+    || ![...document.querySelectorAll('label[role="radio"]')].some(e => e.innerText.trim() === '按量计费'))) return false;
+  const ids = [...document.querySelectorAll('table tbody tr')].filter(r => r.cells.length >= 7)
+    .map(r => r.querySelector('input[type="radio"]')?.value).filter(Boolean).join('|');
+  return ids && ids !== previous && ids;
+}
 // 型号标签按名称定位，并容许库存计数变化；不同后缀（4090D、48GB 等）不会被匹配。
 const optionPattern = name => new RegExp('^\\s*' + escaped(name).replace(/\s+/g, '\\s+') + '(?:\\s*[(（]\\s*\\d+\\s*\\/\\s*\\d+\\s*[)）])?\\s*$');
 const LIMITED_RETRY = { retryable: true, maxRetries: 2 };
 const RACE = { race: true };
+// 组合任务的目标型号已通过原机规格核实。列表缺项只影响本轮克隆，不能放宽匹配或吞掉同名歧义。
+const missingRaceModel = (config, error) => config.mode === 'clone' && config.raceBoot === true
+  && error.code === 'MODEL_MISSING' && error.absent === true;
 // 登录失效、人工验证、网络被拒等会话问题：换页面重读解决不了，直接报给用户。
 const SESSION_ERRORS = ['LOGIN_REQUIRED', 'HUMAN_REQUIRED', 'LOGIN_CHECK_REQUIRED', 'BROWSER_NETWORK_DENIED'];
 // 克隆页地址由 AutoDL 克隆对话框生成（2026-10-29 读取其公开前端代码）：id 为源实例；
@@ -145,13 +172,31 @@ function readCheckboxes(labels, pattern) {
   });
 }
 // 本轮扫描摘要：只陈述实际读取的范围；首页模式未翻页时不声称已遍历全部。
+// 只解释读到空卡却不能下单的主机。日志限定长度，不输出实例 ID 或表格原文。
+function excludedHosts(hosts, config, source) {
+  const notes = [];
+  for (const host of hosts) {
+    if (!(host.available > 0) || gpuKey(host.gpuModel) !== gpuKey(config.gpuModel)) continue;
+    const reasons = candidateReasons(host, config, source).map(reason => {
+      if (reason === '库存不足' && host.disabled) return '平台不可选';
+      if (reason === '数据盘容量不足') return '可扩容 ' + (host.expandableGB ?? '未知') + ' GB，需 ' + requiredDiskGB(config, source) + ' GB';
+      if (reason === '驱动/CUDA 不兼容或未知') return '驱动或 CUDA 不符（上限 ' + (host.maxCuda || '未知') + '）';
+      return reason;
+    });
+    if (reasons.length) notes.push((host.number || '主机') + ' 空闲 ' + host.available + ' 张，' + reasons.join('、'));
+    if (notes.length === 2) break;
+  }
+  return notes.length ? '；' + notes.join('；') : '';
+}
 function scanSummary({ config, hosts, regions, found, firstPageOnly, timing }) {
   const where = regions.map(r => r.region + (r.missing ? '（没有此型号，已跳过）' : r.unavailable ? '（' + r.unavailable + '当前不可选，已跳过）' : r.found ? '（读到第 ' + r.pages + ' 页命中）' : r.stalled ? '（翻页停滞，已读 ' + r.pages + ' 页）'
     : r.exhausted ? '（' + r.pages + ' 页，已到末页）' : '（仅读第 1 页）')).join('、');
   const s = ms => (ms / 1000).toFixed(1);
   const head = (firstPageOnly ? '首页快速检查' : '完整翻页检查') + '：' + config.gpuModel + ' × ' + config.gpuCount + '，' + where
-    + '，共读取 ' + hosts.length + ' 台主机，用时 ' + s(timing.totalMs) + ' 秒（打开页面 ' + s(timing.openMs) + '、筛选 ' + s(timing.filterMs) + '、读列表 ' + s(timing.scanMs) + '）';
+    + '，共读取 ' + hosts.length + ' 台主机，用时 ' + s(timing.totalMs) + ' 秒（打开页面 ' + s(timing.openMs) + '、筛选 ' + s(timing.filterMs) + '、读列表 ' + s(timing.scanMs)
+    + (timing.catalogMs ? '、汇总 ' + s(timing.catalogMs) : '') + '）';
   if (found) return head + '；找到合格候选，停止扫描并立即核验配置报价';
+  if (regions.some(r => r.accounted)) return head + '；汇总与页面空闲数一致，已核对相应主机，未翻后页';
   if (regions.length && regions.every(r => r.unavailable || r.missing)) return head + '；所选地区的地区、型号或卡数选项当前都不可选，下一轮继续检查';
   if (regions.some(r => r.stalled)) return head + '；翻页后内容没有变化，本轮未读完列表，下轮重新检查';
   if (regions.every(r => r.exhausted)) return head + '；所选地区列表均已读到末页，未找到符合条件的主机';
@@ -378,9 +423,21 @@ export class AutoDLBrowserAdapter {
       fail('LOGIN_CHECK_REQUIRED', '尚未确认 AutoDL 登录。请在“连接 AutoDL”中检查登录状态，然后恢复任务');
     }
   }
-  async settle() {
+  async settle(bootId = '') {
+    const deadline = Date.now() + 12000;
+    if (bootId && this.page.waitForFunction) {
+      try {
+        const ready = await this.page.waitForFunction(bootListReady, bootId, { timeout: 1800, polling: 50 });
+        const text = await ready.jsonValue();
+        await ready.dispose();
+        await sleep(85);
+        if (text && await this.page.evaluate(bootListReady, bootId) === text) return;
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+      }
+    }
     // 初始空表也可能只是异步加载，不能将其立刻当作零库存/空基线。
-    await this.page.waitForLoadState('networkidle', { timeout: 12000 }).catch(() => {});
+    await this.page.waitForLoadState('networkidle', { timeout: Math.max(1, deadline - Date.now()) }).catch(() => {});
     await this.waitForLoadingMask();
     await sleep(400);
   }
@@ -389,9 +446,33 @@ export class AutoDLBrowserAdapter {
       .every(e => !e.getClientRects().length || getComputedStyle(e).visibility === 'hidden'), null, { timeout: 15000 })
       .catch(() => { throw new AppError('LOADING', 'AutoDL 资源列表仍在加载', { retryable: true }); });
   }
-  async goto(url) {
+  // 仅用于只读选机和翻页。付费前的报价结算、实例基线和最后一次复核仍走原流程。
+  async waitHostTable({ previous = null, clone = false } = {}) {
+    if (this.page.waitForFunction) {
+      try {
+        // waitForFunction 的判定保持同步，避免把尚未完成的 Promise 当作已就绪。
+        const condition = { previous, clone };
+        const ready = await this.page.waitForFunction(hostTableReady, condition, { timeout: clone ? 3200 : 1700, polling: 40 });
+        const signature = await ready.jsonValue();
+        await ready.dispose();
+        // 给表格重排及分页按钮一次刷新机会，不稳定时回退原等待。
+        await sleep(85);
+        if (signature && await this.page.evaluate(hostTableReady, condition) === signature) return;
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+      }
+    }
+    // 空表、慢响应和不常见的页面结构，继续按原方式等待加载。
+    await this.settle();
+  }
+  async goto(url, { bootId = '' } = {}) {
     const p = await this.browser();
-    try { await p.goto(url, { waitUntil: 'domcontentloaded' }); await this.settle(); await this.checkPage(); }
+    try {
+      await p.goto(url, { waitUntil: 'domcontentloaded' });
+      if (url.startsWith(BASE + '/cloneInstance?')) await this.waitHostTable({ clone: true });
+      else await this.settle(url === LIST ? bootId : '');
+      await this.checkPage();
+    }
     catch (e) { if (e instanceof AppError) throw e;
       if (isNetworkAccessDenied(e)) {
         this.setSession('network_blocked');
@@ -532,21 +613,27 @@ export class AutoDLBrowserAdapter {
       this.lateCreation(t, rows);
       const info = rows.find(row => hasId(row, t.config.sourceId));
       const source = validateBootSource(t.config, info && { ...info, id: t.config.sourceId });
-      // 刚刚已经读完整个列表。若原机就在当前页，保留精确定位，仍由 boot 重读状态。
-      if (inspection && source.stopped && source.gpuAvailable === true) {
+      // 已先完成迟到创建核对。原机在当前页时，两条分支都可复用刚核实的行。
+      if (inspection && source.stopped) {
         const match = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel, { currentPageOnly: true });
-        if (match) Object.assign(inspection, { row: match.row, page: this.page, sourceId: source.id, at: Date.now() });
+        if (match) {
+          validateBootSource(t.config, match.info);
+          Object.assign(inspection, { row: match.row, visible: match.visible, page: this.page, sourceId: source.id, at: Date.now() });
+          return match.info;
+        }
       }
       return source;
     }
-    const { row, info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel);
+    const { row, info, visible } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel,
+      { bootProbe: !t.operation && (t.config.mode === 'boot' || t.config.raceBoot && t.config.pricePolicy === 'limits') });
     validateBootSource(t.config, info);
-    if (inspection) Object.assign(inspection, { row, page: this.page, sourceId: info.id, at: Date.now() });
+    if (inspection) Object.assign(inspection, { row, visible, page: this.page, sourceId: info.id, at: Date.now() });
     return info;
   }
   // 已核对 2026-11-05 官方公开前端 index.7d7f696b.js：普通实例“开机”先弹出
   // “确认开机吗？”；点击对话框“确定”才提交有卡开机，不使用“更多”里的无卡入口。
   async boot(t, mark, inspection) {
+    const capped = t.config.raceBoot && t.config.pricePolicy === 'limits';
     // 同一轮已加载的列表只复用精确绑定 ID 的定位器，不复用旧库存或状态。
     // 没有本轮定位、页面变化或定位已过期时走原来的完整导航。
     let row, info;
@@ -557,12 +644,12 @@ export class AutoDLBrowserAdapter {
       try { info = await this.readInstanceRow(row, t.config.gpuModel); }
       catch (error) { if (error.code !== 'INSTANCE') throw error; }
     }
-    if (!info) ({ row, info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel));
+    if (!info) ({ row, info } = await this.findInstanceRow(t.config.sourceId, t.config.gpuModel, { bootProbe: !!capped }));
     validateBootSource(t.config, info);
     // 二次核验变成未知也不能替组合任务占用付费执行权；下一轮可继续检查同区克隆。
     if (info.stopped && !info.running && info.gpuAvailable === false)
       return { noStock: true, message: '开机前复核时原实例所在主机 GPU 不足，继续监测' };
-    if (!info.stopped || info.running || info.starting || t.config.raceBoot && info.gpuAvailable !== true)
+    if (!info.stopped || info.running || info.starting || t.config.raceBoot && !capped && info.gpuAvailable !== true)
       return { notSubmitted: true, message: '原实例状态或库存已变化，未点击开机' };
     const start = row.getByRole('button', { name: '开机', exact: true });
     const dialog = this.page.locator('.el-message-box:visible').filter({ hasText: '确认开机吗？' });
@@ -581,6 +668,19 @@ export class AutoDLBrowserAdapter {
       if (Date.now() >= deadline) fail('BOOT_CONFIRM', '没有出现“确认开机吗？”对话框；未确认开机，请查看专用浏览器');
       await this.page.evaluate(waitForBootSignal);
     }
+    // 仅出现本轮确认框时查询原机单价，避免每次缺卡都读取整区列表。身份、型号和主机号必须一致。
+    const checkPrice = async () => {
+      if (!capped) return true;
+      const c = t.config;
+      const live = await this.marketHosts({ region: info.region, model: c.gpuModel });
+      const rows = live.rows.filter(h => h.hostId === c.sourceId.split('-')[0]);
+      const host = rows[0], rate = host?.pricePerHour;
+      if (rows.length !== 1 || !info.hostNumber || host.hostNumber !== info.hostNumber || host.region !== info.region
+        || host.model !== c.gpuModel || !Number.isFinite(rate) || rate <= 0 || !(rate <= c.maxGpuHourly)
+        || !(Math.round(rate * c.gpuCount * 100) <= Math.round(c.maxTotalHourly * 100)))
+        return false;
+      return true;
+    };
     // 看到本轮确认框才发起账号复核。锁定此刻的按钮，框被替换时不能点击新框。
     let buttons = [];
     try {
@@ -589,9 +689,11 @@ export class AutoDLBrowserAdapter {
         if (buttons.length !== 1 || !await buttons[0].isEnabled()) fail('BOOT_CONFIRM', '开机确认按钮不可用，未确认');
       };
       // 两边都收尾后才释放工作页，避免账号核验请求晚于下一轮返回。
-      const [owner, controls] = await Promise.allSettled([this.verifyTaskOwner?.(t), checkButton()]);
+      const [owner, controls, price] = await Promise.allSettled([this.verifyTaskOwner?.(t), checkButton(), checkPrice()]);
       if (owner.status === 'rejected') throw owner.reason;
       if (controls.status === 'rejected') throw controls.reason;
+      if (price.status === 'rejected') throw price.reason;
+      if (!price.value) return { notSubmitted: true, message: '原机实时价格超限或无法核实，本轮不确认开机，继续监测' };
       const confirm = buttons[0];
       const [signals, count, visible, enabled] = await Promise.all([this.clickSignals(), dialog.count(), confirm.isVisible(), confirm.isEnabled()]);
       const late = bootFeedback({ ...signals, dialogs: signals.dialogs.filter(text => !text.includes('确认开机吗？')) });
@@ -622,8 +724,8 @@ export class AutoDLBrowserAdapter {
     // 页面没有结果不能视为失败，交给引擎只读核对，不再次点击。
     return { unclear: true };
   }
-  async findInstanceRow(id, expectedModel = '', { currentPageOnly = false } = {}) {
-    if (!currentPageOnly) await this.goto(LIST);
+  async findInstanceRow(id, expectedModel = '', { currentPageOnly = false, bootProbe = false } = {}) {
+    if (!currentPageOnly) await this.goto(LIST, { bootId: bootProbe ? id : '' });
     for (let turn=0; turn<100; turn++) {
       const page = await this.readInstancePage(expectedModel);
       const matched = page.instances.map((info, i) => ({ info, raw: page.rows[i] })).filter(({ info }) => info.id === id);
@@ -634,7 +736,7 @@ export class AutoDLBrowserAdapter {
         const identity = this.page.locator(`td:nth-child(${raw.identityColumn + 1}) div[style*="cursor"][style*="pointer"]`).filter({ hasText: new RegExp('^' + escaped(id) + '$') });
         const row = this.page.locator('table tbody tr').filter({ has: identity });
         if (await row.count() !== 1) fail('INSTANCE', '目标实例的身份列已变化，请重新读取列表');
-        return { row, info };
+        return { row, info, visible: page.instances };
       }
       if (currentPageOnly) return null;
       const next = this.page.locator('.el-pagination .btn-next:visible');
@@ -645,19 +747,38 @@ export class AutoDLBrowserAdapter {
     }
     fail('SOURCE_NOT_FOUND', '未在当前账号中找到指定实例，请核对完整 ID 与账号');
   }
-  // 克隆入口：对源实例只做“更多 → 克隆实例 → 继续”三次点击，打开 AutoDL 的克隆页，不改动源实例。
-  // 克隆页地址在内存中保留约10分钟，期间直接打开，不再反复展开源实例的菜单；地址或页面不符时重新走一遍菜单。
-  async openClone(t) {
-    const c = t.config, key = [t.id, c.sourceId, wantsDataDisk(c)].join('|'), cached = this.cloneCache;
+  currentClonePage(t) {
+    const c = t.config, key = clonePageKey(t), cached = this.cloneCache;
     // 复制数据盘时克隆页地址里的源数据盘容量只沿用 1 分钟：期间源数据盘若被扩容，重新打开才能读到新容量。
     const maxAge = wantsDataDisk(c) ? Math.min(this.cloneCacheMs, 60000) : this.cloneCacheMs;
-    if (cached?.key === key && Date.now() - cached.at < maxAge) {
+    const age = Date.now() - cached?.at;
+    return cached?.key === key && age >= 0 && age < maxAge ? cached : null;
+  }
+  currentOriginalRow(t, inspection) {
+    const age = Date.now() - inspection?.at;
+    return t.config.raceBoot && inspection?.row && inspection.page === this.page && inspection.sourceId === t.config.sourceId
+      && inspection.taskId === t.id && inspection.ownerId === t.ownerId && inspection.attempt === t.attempts
+      && age >= 0 && age < 2000 && this.page.url().split(/[?#]/)[0] === LIST;
+  }
+  // 克隆入口：对源实例只做“更多 → 克隆实例 → 继续”三次点击，打开 AutoDL 的克隆页，不改动源实例。
+  async openClone(t, inspection) {
+    const c = t.config, cached = this.currentClonePage(t);
+    if (cached) {
       try { await this.goto(cached.url); return { ...cached.info, ...this.readClonePage(c) }; }
       catch (error) { if (!['CLONE_URL', 'COPY_DISK', 'DISK_UNKNOWN'].includes(error.code)) throw error; }
       this.cloneCache = null;
     }
     this.cloneCache = null;
-    const { row, info } = await this.findInstanceRow(c.sourceId, c.gpuModel);
+    // 组合任务刚读过原机列表。只复用本轮精确定位器，状态和身份均从当前行再读。
+    let located;
+    if (this.currentOriginalRow(t, inspection)) {
+      await this.checkPage();
+      try {
+        const info = await this.readInstanceRow(inspection.row, c.gpuModel);
+        if (info?.id === c.sourceId) located = { row: inspection.row, info };
+      } catch (error) { if (error.code !== 'INSTANCE') throw error; }
+    }
+    const { row, info } = located || await this.findInstanceRow(c.sourceId, c.gpuModel);
     validateCloneSource(c, info);
     // 点击前再核对这一行仍是源实例，避免列表重排后点到别的实例。
     if (!hasId(await this.readInstanceRow(row, c.gpuModel), c.sourceId)) fail('SOURCE_GUARD', '源实例所在行在点击前发生变化，未点击任何按钮');
@@ -679,9 +800,11 @@ export class AutoDLBrowserAdapter {
     if (await next.count() !== 1) fail('CLONE_DOM', '克隆对话框中没有唯一的“继续”按钮，未继续');
     if (!(await next.isEnabled())) fail('CLONE_LIMIT', 'AutoDL 克隆对话框的“继续”不可用，可能今天的克隆次数已用完；源实例未受影响');
     await this.cloneClick(next, '继续');
-    await this.page.waitForURL('**/cloneInstance?**'); await this.settle();
+    await this.page.waitForURL('**/cloneInstance?**', { waitUntil: 'domcontentloaded' });
+    await this.waitHostTable({ clone: true });
+    await this.checkPage();
     const page = this.readClonePage(c);
-    this.cloneCache = { key, url: this.page.url(), info, at: Date.now() };
+    this.cloneCache = { key: clonePageKey(t), url: this.page.url(), info, at: Date.now() };
     return { ...info, ...page };
   }
   // 只允许点击这三个文字完全相同的按钮；点击前再读一次文字，不符就不点。
@@ -723,7 +846,14 @@ export class AutoDLBrowserAdapter {
     });
   }
   async selectModel(model) {
-    const initial = await this.modelFilter(model), targets = initial.filter(option => option.target);
+    let initial = await this.modelFilter(model);
+    // 主机表、型号和库存数字可能分批渲染。命中时不等待，缺项时只重读页面，不重新发起查询。
+    for (const ms of [60, 120, 240, 480]) {
+      if (initial.some(option => option.target)) break;
+      await sleep(ms);
+      initial = await this.modelFilter(model);
+    }
+    const targets = initial.filter(option => option.target);
     // absent：当前地区的型号筛选里没有这个型号（多地区任务据此跳过该地区）；多个同名项仍按页面异常停止。
     if (!targets.length) throw new AppError('MODEL_MISSING', '当前地区的 GPU 型号筛选中没有“' + model + '”，请在表单中点“同步 AutoDL 型号”核对该地区的官方型号；不会改用其他显卡', { absent: true });
     if (targets.length !== 1) fail('MODEL_MISSING', '无法唯一找到指定 GPU 型号“' + model + '”，请核对官方完整名称；不会改用默认显卡');
@@ -731,7 +861,7 @@ export class AutoDLBrowserAdapter {
     if (targets[0].disabled && targets[0].checked !== true) fail('OPTION_DISABLED', 'GPU 型号“' + targets[0].name + '”当前不可选；未改用其他型号，本次未提交');
     const control = option => option.kind === 'all' ? this.modelOptionControl('全部') : this.modelOptionControl(option.model);
     // 已经只选中目标型号时不点击、不等待重新加载。
-    if (exactModelFilter(initial)) return;
+    if (exactModelFilter(initial)) return parseGpuStockLabel(targets[0].name);
     // 先勾选目标，再取消“全部”和其他型号：兼容“至少保留一项”和“全部”互斥等规则。
     // 每步都重新读取并按名称定位，页面重排或重渲染后不会沿用旧位置。
     let options = initial;
@@ -750,7 +880,7 @@ export class AutoDLBrowserAdapter {
       }
       await this.settle();
       options = await this.modelFilter(model);
-      if (exactModelFilter(options)) return;
+      if (exactModelFilter(options)) return parseGpuStockLabel(options.find(option => option.target).name);
     }
     fail('MODEL_FILTER', 'GPU 型号筛选未能只保留“' + model + '”（' + describeModelFilter(options) + '）；可能被页面重置，本次未提交', LIMITED_RETRY);
   }
@@ -773,25 +903,35 @@ export class AutoDLBrowserAdapter {
   // firstPageOnly 只读当前第一页/首屏；untilId 用于提交前精确找回候选，始终可翻页。
   // skip：暂时不选的主机（最近被平台拒绝），不算命中，继续往后找。
   // 返回 exhausted 表示确实读到列表末尾；stalled 表示翻页后内容始终不变，不能当作已遍历。
-  async scanHosts(region, { config = null, source = null, untilId = null, firstPageOnly = false, skip = () => false } = {}) {
+  async scanHosts(region, { config = null, source = null, untilId = null, firstPageOnly = false, skip = () => false, settled = false, advertisedFree = null } = {}) {
     const hosts = new Map(); let previous = null, stable = 0, pages = 0, waiting = 0;
     for (let turn = 0; turn < 100; turn++) {
-      await this.settle();
-      const current = await this.readHosts(region, config?.gpuModel); current.forEach(h => hosts.set(h.id, h));
+      // 进入页面、变更地区/型号/卡数后均已等过加载，首屏不重复等待。
+      if (!turn && !settled) await this.settle();
+      else if (turn && waiting === 1) await this.waitHostTable({ previous });
+      else if (turn && !waiting && previous) await this.waitHostTable();
+      else if (turn) await this.settle();
+      const current = await this.readHosts(region, config?.gpuModel);
       const signature = current.map(h => h.id).join('|'), changed = signature !== previous;
+      // 过渡期的空表或旧页不能当作新页，也不能再次点下一页。超时只报告已读范围。
+      if (waiting && (!signature || !changed)) {
+        if (waiting++ < 3) continue;
+        return { hosts: [...hosts.values()], pages, exhausted: false, stalled: true };
+      }
+      waiting = 0;
+      current.forEach(h => hosts.set(h.id, h));
       if (changed) pages++;
       stable = changed ? 0 : stable + 1; previous = signature;
       const result = extra => ({ hosts: [...hosts.values()], pages, exhausted: false, stalled: false, ...extra });
       const found = untilId ? hosts.has(untilId) : !!config && current.some(h => !skip(h) && !candidateReasons(h, config, source).length);
       if (found) return result({ found: true });
-      // 点击下一页后内容还没变化：继续等待加载，不再次点击，以免跳过一页。
-      if (waiting) {
-        if (changed) waiting = 0;
-        else if (waiting++ < 3) continue;
-        else return result({ stalled: true });
-      }
       const more = await this.moreHosts();
       if (firstPageOnly && !untilId && (more || stable >= 1)) return result({ exhausted: !more });
+      // 仅省去首页之后的空翻。首屏空闲数逐行可确认，且与同轮汇总、勾选型号完全一致才提前返回。
+      if (more === 'page' && pages === 1 && !untilId && Number.isSafeInteger(advertisedFree) && current.length
+        && current.length === hosts.size && current.every(h => gpuKey(h.gpuModel) === gpuKey(config.gpuModel)
+          && Number.isSafeInteger(h.available) && Number.isSafeInteger(h.total) && h.available >= 0 && h.available <= h.total)
+        && current.reduce((sum, h) => sum + h.available, 0) === advertisedFree) return result({ accounted: true });
       if (more === 'page') { await this.page.locator('.el-pagination .btn-next:visible').click(); waiting = 1; continue; }
       // 滚动没有实际移动（例如容器不可滚动）时按已到底处理，不空转到上限。
       if (more === 'scroll' && await this.page.locator('.el-table__body-wrapper').evaluateAll(elements => {
@@ -805,31 +945,44 @@ export class AutoDLBrowserAdapter {
     fail('PAGE_LIMIT', '资源列表扫描达到保护上限，请检查页面翻页控件');
   }
   async collectHosts(region, options = {}) { return (await this.scanHosts(region, options)).hosts; }
-  async probe(t, { scope = 'full', skip = () => false, precheck = null, catalogConcurrency = 2 } = {}) {
+  async probe(t, { scope = 'full', skip = () => false, precheck = null, catalogConcurrency = 2, inspection } = {}) {
     this.prepared = null; this.probed = null;
-    const started = Date.now(), firstPageOnly = scope === 'first-page';
-    let catalogMs = 0;
-    if (t.config.mode === 'create' && !this.readonlyPrechecks.canReuseCatalog(t, precheck)) {
-      // 型号汇总只用于确认“所有目标地区空闲为零”；不足所需卡数、未知或缺项仍进入原主机精确扫描。
-      // 请求失败直接交给引擎退避，不再额外导航 DOM 形成第二次请求；克隆保持原源实例校验流程。
-      const catalog = await this.taskGpuCatalog(t.config.regions, t.config.gpuModel, { parallelism: catalogConcurrency });
+    const started = Date.now(), c = t.config;
+    // 先走原机检查。仅本轮已核对账号、原机和规格的组合任务才允许以同区汇总排除空轮。
+    const raceCatalog = c.mode === 'clone' && c.scanScope === 'first-page' && t.ownerId && this.verifyTaskOwner && this.session.state === 'ready'
+      && inspection?.source && this.currentOriginalRow(t, inspection);
+    if (raceCatalog) validateCloneSource(c, inspection.source);
+    let catalogMs = 0, raceStock = null;
+    if (raceCatalog || c.mode === 'create' && !this.readonlyPrechecks.canReuseCatalog(t, precheck)) {
+      let catalog;
+      try { catalog = await this.taskGpuCatalog(c.regions, c.gpuModel, { parallelism: catalogConcurrency }); }
+      catch (error) {
+        // 克隆预筛是可选加速。仅格式不支持时回到原页面，登录变化、限流、网络异常仍交给引擎处理。
+        if (!raceCatalog || error.code !== 'INVENTORY_UNAVAILABLE' || error.retryable) throw error;
+      }
       catalogMs = Date.now() - started;
-      // 预筛可能提前结束；只有全部所选地区均返回明确零库存时才不进入主机页面。
-      const noStock = t.config.regions.every(region => catalogRegionHasNoStock(
-        catalog?.regions?.find(item => item.region === region), t.config.gpuModel));
-      if (noStock) {
-        this.lastSource = null;
-        return { source: null, hosts: [], complete: true, scope, catalogOnly: true,
-          // 这里是精确型号在全部请求地区的汇总总卡数，不是扫描到的主机数量。
-          catalogTotal: t.config.regions.reduce((sum, region) => sum + catalog.regions.find(row => row.region === region)
-            .models.find(model => gpuKey(model.model) === gpuKey(t.config.gpuModel)).total, 0),
-          summary: '型号汇总确认无空闲，本轮不进入主机列表',
-          timing: { catalogMs, openMs: 0, filterMs: 0, scanMs: 0, totalMs: Date.now() - started } };
+      const stocks = c.regions.map(region => {
+        const rows = catalog?.regions?.filter(row => row.region === region);
+        return rows?.length === 1 ? catalogRegionStock(rows[0], c.gpuModel) : null;
+      });
+      if (raceCatalog && stocks[0]?.total > 0 && catalogMs >= 0 && catalogMs < Math.min(c.pollSeconds * 1000, 5000))
+        raceStock = stocks[0];
+      if (stocks.length && stocks.every(stock => stock?.available === 0)) {
+        const catalogTotal = stocks.reduce((sum, stock) => sum + stock.total, 0);
+        const page = raceCatalog && this.currentClonePage(t);
+        // 初次、克隆地址过期或到达复查周期，独立看一次首页，避免持续零值遮住主机变动。
+        const sincePage = Date.now() - page?.checkedAt;
+        if (!raceCatalog || raceStock && sincePage >= 0 && sincePage < 10000) {
+          this.lastSource = null;
+          return { source: null, hosts: [], complete: true, scope, catalogOnly: true, catalogTotal,
+            summary: raceCatalog ? '同区型号汇总无空闲，继续监测（' + catalogMs + ' 毫秒）' : '型号汇总确认无空闲，本轮不进入主机列表',
+            timing: { catalogMs, openMs: 0, filterMs: 0, scanMs: 0, totalMs: Date.now() - started } };
+        }
       }
     }
     const openStarted = Date.now();
     let source = null;
-    if (t.config.mode === 'clone') source = await this.openClone(t);
+    if (t.config.mode === 'clone') source = await this.openClone(t, inspection);
     else await this.goto(`${BASE}/create`);
     const opened = Date.now();
     await this.radio('按量计费');
@@ -837,31 +990,42 @@ export class AutoDLBrowserAdapter {
     for (const region of t.config.regions) {
       // 多地区监测时，某个地区的型号筛选里没有此型号就跳过该地区；所有所选地区都没有才报错停止。
       // 地区、型号或卡数选项当前不可选（灰色）：本轮跳过该地区，不点击，下一轮再看；不当作页面故障停下任务。
-      let step = '地区';
+      let step = '地区', pageStock;
       try {
-        await this.radio(region); step = '型号'; await this.selectModel(t.config.gpuModel);
+        await this.radio(region); step = '型号'; pageStock = await this.selectModel(t.config.gpuModel);
         step = '卡数'; await this.radio(String(t.config.gpuCount));
       } catch (error) {
-        if (error.code === 'OPTION_DISABLED') { regions.push({ region, pages: 0, exhausted: false, stalled: false, found: false, unavailable: step }); continue; }
+        if (error.code === 'OPTION_DISABLED' || missingRaceModel(t.config, error)) {
+          regions.push({ region, pages: 0, exhausted: false, stalled: false, found: false, unavailable: step });
+          continue;
+        }
         if (!error.absent || t.config.regions.length < 2) throw error;
         regions.push({ region, pages: 0, exhausted: true, stalled: false, found: false, missing: true });
         continue;
       }
       const scanStarted = Date.now();
-      const scan = await this.scanHosts(region, { config: t.config, source, firstPageOnly, skip });
+      // 有空卡时，新打开的克隆页仍按原周期完整查找。跨页、数量变化或旧快照都不使用提前结束。
+      const agreed = raceStock && pageStock?.available === raceStock.available && pageStock.total === raceStock.total
+        && (raceStock.available === 0 || this.currentClonePage(t)?.checkedAt && scanStarted - started < 5000);
+      const scan = await this.scanHosts(region, { config: c, source, firstPageOnly: scope === 'first-page', skip, settled: true,
+        advertisedFree: agreed ? raceStock.available : null });
+      if (scan.accounted) scope = 'first-page';
       scanMs += Date.now() - scanStarted;
-      hosts.push(...scan.hosts); regions.push({ region, pages: scan.pages, exhausted: scan.exhausted, stalled: scan.stalled, found: !!scan.found });
+      hosts.push(...scan.hosts); regions.push({ region, pages: scan.pages, exhausted: scan.exhausted, stalled: scan.stalled, found: !!scan.found, accounted: scan.accounted });
       if (scan.found) break;
     }
     if (regions.length && regions.every(r => r.missing))
       fail('MODEL_MISSING', '所选地区（' + t.config.regions.join('、') + '）的 GPU 型号筛选中都没有“' + t.config.gpuModel + '”，请点“同步 AutoDL 型号”核对后重新选择；不会改用其他显卡或地区');
     // 源实例信息（地区、型号、数据盘、源环境 CUDA）随观察结果返回；克隆页地址只在适配器内存中。
     this.lastSource = source;
+    const page = raceCatalog && this.currentClonePage(t);
+    if (page && regions.some(r => r.pages > 0 && !r.stalled)) page.checkedAt = Date.now();
     const found = regions.some(r => r.found), complete = !found && regions.length === t.config.regions.length && regions.every(r => r.exhausted);
     // 命中时记住当前表单：同一轮 prepare 可直接在此页继续，不再重新打开页面和设置筛选。
     if (found) this.probed = { taskId: t.id, region: regions.at(-1).region, page: this.page, url: this.page.url?.() || '', at: Date.now() };
     const timing = { catalogMs, openMs: opened - openStarted, filterMs: Date.now() - opened - scanMs, scanMs, totalMs: Date.now() - started };
-    const summary = scanSummary({ config: t.config, hosts, regions, found, firstPageOnly, timing });
+    const summary = scanSummary({ config: c, hosts, regions, found, firstPageOnly: scope === 'first-page', timing })
+      + (found ? '' : excludedHosts(hosts, c, source));
     return { source, hosts, summary, scope, complete, timing };
   }
   async openImageMenu() {
@@ -990,30 +1154,66 @@ export class AutoDLBrowserAdapter {
   }
   // 已命中且留在同一表单时，复用工作台的只读实例查询。只接受数据完整的单页结果，
   // 不缓存，不把未读完的分页或缺失的字段当作“未创建”。网络、登录和限流异常不追加请求。
-  async readBaseline() {
-    const { list, result_total: total } = await this.observatoryInstances({ pageIndex: 1, pageSize: 100 });
+  readBaseline({ list, result_total: total }, task, inspection) {
     if (!Array.isArray(list) || !list.length || total !== list.length || total > 100) return null;
     if (list.some(row => typeof row?.uuid !== 'string' || !/^[a-z0-9]{8,24}-[a-z0-9]{6,24}$/i.test(row.uuid)
-      || !row.region_name || !row.gpu_type_name || !Number.isSafeInteger(row.req_gpu_amount) || row.req_gpu_amount < 1 || !row.status)
+      || (row.gpu_type_name != null && typeof row.gpu_type_name !== 'string')
+      || !row.region_name || !Number.isSafeInteger(row.req_gpu_amount) || row.req_gpu_amount < 1 || !row.status)
       || new Set(list.map(row => row.uuid)).size !== total) return null;
-    return list.map(sourceFromApi);
+    if (list.every(row => row.gpu_type_name?.trim())) return list.map(sourceFromApi);
+    // 关机实例有时缺型号。只允许用本轮检查原机时读到的同页实例逐条补齐，主键和状态始终来自新查询。
+    const c = task?.config, source = inspection?.source, age = Date.now() - inspection?.at;
+    if (c?.mode !== 'clone' || !c.raceBoot || !source || !inspection.row
+      || !this.page || inspection.page !== this.page || !(age >= 0 && age < 10000)
+      || !task.ownerId || inspection.ownerId !== task.ownerId || inspection.taskId !== task.id || inspection.attempt !== task.attempts) return null;
+    if (inspection.sourceId !== c.sourceId || source.id !== c.sourceId || source.gpuAvailable === true || source.region !== c.regions[0]
+      || source.gpuCount !== c.gpuCount || !source.gpuModel || source.gpuModel !== c.gpuModel) return null;
+    const visible = inspection.visible || [source];
+    if (visible.length !== total || !visible.includes(source)) return null;
+    const byId = new Map(visible.map(item => [item.id, item]));
+    if (byId.size !== total) return null;
+    const rows = [];
+    for (const row of list) {
+      const item = byId.get(row.uuid);
+      if (!item || row.machine_id !== row.uuid.split('-')[0] || row.machine_id.length !== 10 || !item.hostNumber
+        || row.status !== 'shutdown' || !item.stopped || item.running || item.starting || item.failed || item.cardless
+        || item.region !== row.region_name || item.gpuCount !== row.req_gpu_amount || !item.gpuModel?.trim()
+        || row.gpu_type_name?.trim() && row.gpu_type_name !== item.gpuModel) return null;
+      rows.push(sourceFromApi({ ...row, gpu_type_name: item.gpuModel }));
+    }
+    return rows;
   }
   // 在另一个标签页读取实例全集，作为提交前对账基线；主标签页同时继续填写表单。
   // Playwright 启动的浏览器中非当前标签页不降频（2026-10-29 本机 Edge 实测），读取与等待可正常进行。
-  async startBaseline(model, task) {
+  async startBaseline(model, task, inspection) {
     if (task?.ownerId && this.verifyTaskOwner && this.session.state === 'ready') {
-      const listedAt = Date.now(), result = this.readBaseline();
+      const listedAt = Date.now();
+      const usable = data => {
+        const rows = this.readBaseline(data, task, inspection);
+        return rows && (task.config.mode !== 'clone' || rows.some(row => row.id === task.config.sourceId)) ? rows : null;
+      };
+      // 多实例缺型号、分页不全等情况一经发现，就与表单结算并行加载完整列表。网络和认证失败不追加请求。
+      let fallback, closed = false;
+      const openTab = () => fallback ||= this.startBaseline(model);
+      const result = this.observatoryInstances({ pageIndex: 1, pageSize: 100 }).then(async data => {
+        if (!closed && !usable(data)) await openTab();
+        return data;
+      });
       result.catch(() => {});
       return {
         listedAt,
         collect: async () => {
-          const rows = await result;
-          if (rows && (task.config.mode !== 'clone' || rows.some(row => row.id === task.config.sourceId))) return rows;
-          // 空表、多页或缺少可信主键等情形仍从官方页面核对完整列表。
-          const tab = await this.startBaseline(model);
-          try { return await tab.collect(); } finally { await tab.close(); }
+          const data = await result;
+          // 只在真正使用时认定原机证据有效。表单准备期间过期也须走完整页面。
+          const rows = !fallback && usable(data);
+          return rows || (await openTab()).collect();
         },
-        close: () => result.catch(() => {}),
+        close: async () => {
+          closed = true;
+          await result.catch(() => {});
+          const tab = await fallback?.catch(() => null);
+          await tab?.close();
+        },
       };
     }
     const main = this.page, tab = await this.context.newPage(), adapter = this;
@@ -1036,11 +1236,11 @@ export class AutoDLBrowserAdapter {
       };
     } catch (error) { await close(); throw error; }
   }
-  async prepare(t, candidate, source) {
+  async prepare(t, candidate, source, inspection) {
     const c = t.config, started = Date.now(), reuse = this.canReuseProbe(t, candidate);
     this.probed = null;
     // 复用扫描页面时先并行核验筛选项。提前接住开页错误，选主机前仍须等待主标签恢复。
-    const opening = this.startBaseline(c.gpuModel, reuse ? t : null);
+    const opening = this.startBaseline(c.gpuModel, reuse ? t : null, inspection);
     opening.catch(() => {});
     try {
       if (!reuse) {
@@ -1060,6 +1260,8 @@ export class AutoDLBrowserAdapter {
         if (!current || candidateReasons(current,c,source).length) throw new AppError('RESOURCE_GONE', '候选主机库存或价格已改变，继续监测', RACE);
         hostChanged = await this.radio(candidate.id, { deferSettle: c.mode === 'clone' });
       } catch (error) {
+        // 命中到核价之间型号也可能消失。此时尚未提交，放弃候选，重新查原机和同区。
+        if (missingRaceModel(c, error)) throw new AppError('RESOURCE_GONE', '核价时未读到目标型号，本轮未提交，继续监测', RACE);
         // 仅资源选项从可选变灰属于竞争；计费方式、镜像等配置问题仍需单独处理。
         if (error.code !== 'OPTION_DISABLED') throw error;
         throw new AppError('RESOURCE_GONE', messageOf(error) + '；本轮未提交，继续监测', RACE);
@@ -1162,7 +1364,7 @@ export class AutoDLBrowserAdapter {
       if (signature === previous) { if (unchanged++ >= 2) break; await this.settle(); continue; }
       previous = signature; unchanged = 0;
       const more = await this.moreHosts();
-      if (more === 'page') { await this.page.locator('.el-pagination .btn-next:visible').click(); await this.settle(); continue; }
+      if (more === 'page') { await this.page.locator('.el-pagination .btn-next:visible').click(); await this.waitHostTable({ previous: signature }); continue; }
       if (more === 'scroll') {
         await this.page.locator('.el-table__body-wrapper').evaluateAll(es => es.forEach(e => { e.scrollTop += Math.max(200, e.clientHeight - 60); }));
         await this.settle(); continue;
@@ -1351,6 +1553,29 @@ export class AutoDLBrowserAdapter {
     return instances.filter(i => isNew(i, baseline)).map(i => ({ ...i, id: freshId(i, baseline) }))
       .filter(i => this.verifyIdentity(i,t) && i.hostNumber === host.number && (!host.region || i.region === host.region) && !claimed.has(i.id));
   }
+  // 有的克隆目标已经显示运行中，只有源实例的状态仍明确标记克隆。磁盘占用只用于跟踪进展，不能证明文件完整。
+  async copyActivity(t, instance) {
+    const { config: c, operation: op } = t;
+    if (!wantsDataDisk(c) || !op.quote?.copyDataDisk || op.sourceId !== c.sourceId || op.receipt?.instanceId !== instance.id
+      || instance.failed || instance.copyFailed || !instance.running || instance.cardless || !t.ownerId || !this.verifyTaskOwner
+      || this.session.state !== 'ready') return null;
+    let data;
+    try { data = await this.observatoryInstances({ pageIndex: 1, pageSize: 100 }); }
+    catch (error) {
+      if (error.code === 'OBSERVATORY_UNAVAILABLE' && !error.retryable) return null;
+      throw error;
+    }
+    const rows = data?.list;
+    if (!Array.isArray(rows) || rows.length !== data.result_total || new Set(rows.map(row => row.uuid)).size !== rows.length) return null;
+    const source = rows.find(row => row.uuid === c.sourceId), target = rows.find(row => row.uuid === instance.id);
+    if (source?.status !== 'shutdown_cloning' || target?.status !== 'running' || target.start_mode === 'non_gpu'
+      || source.region_name !== instance.region || target.region_name !== instance.region || target.req_gpu_amount !== c.gpuCount) return null;
+    const used = row => {
+      const bytes = row.usage_info?.data_disk_used_size;
+      return Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= row.usage_info?.data_disk_total_size ? bytes : null;
+    };
+    return { sourceBytes: used(source), targetBytes: used(target) };
+  }
   async reconcile(t) {
     if (t.operation.stage === 'click_started' && !t.operation.receipt?.instanceId) return this.reconcileUnclear(t);
     const instances = await this.instances(t.config.gpuModel);
@@ -1359,6 +1584,8 @@ export class AutoDLBrowserAdapter {
       const found = instances.find(i => hasId(i, id)), instance = found && { ...found, id };
       if (!instance && Date.now() - t.operation.receipt.acceptedAt < 90000) return {pending:true,reason:'等待平台实例列表显示已绑定的目标实例'};
       if (!this.verifyIdentity(instance,t)) return {ambiguous:true,reason:'已绑定目标实例' + identityProblem(instance, t) + '，请到 AutoDL 核对'};
+      const activity = await this.copyActivity(t, instance);
+      if (activity) Object.assign(instance, { copyActivity: activity, progress: '数据盘复制中', copyComplete: false });
       return {instance:{...instance,gpuVerified:true}, lateIds: this.strays(t, instances, id)};
     }
     const candidates = this.newTargets(instances,t);

@@ -194,6 +194,14 @@ test('首页优先任务首轮完整翻页，之后按完整翻页间隔兜底',
  assert.deepEqual(scopes,['full','first-page','first-page','full','first-page']);
  assert.equal(f.task.lastScan.scope,'first-page');assert.equal(f.task.lastScan.complete,false);assert.equal(f.submissions,0);
 });
+test('完整检查超过设定间隔时先恢复首页，不能连续占用慢翻页，停滞不算完成',async t=>{
+ const f=fixture(t,{scanScope:'first-page',fullScanSeconds:10,pollSeconds:3});
+ f.task.lastFullScanAt=f.engine.clock(); f.advance(59000);
+ f.task.lastScan={scope:'full',complete:true,at:f.engine.clock()};
+ assert.equal(f.engine.scanScope(f.task),'first-page');
+ f.task.lastScan.complete=false;assert.equal(f.engine.scanScope(f.task),'full');
+ f.task.lastScan.complete=true;f.advance(10000);assert.equal(f.engine.scanScope(f.task),'full');
+});
 test('完整检查未完成（命中或停滞）时不更新时间，下轮仍完整翻页；首页恰好读完也算完整',async t=>{
  const f=fixture(t,{availableAfter:100,scanScope:'first-page',fullScanSeconds:60,pollSeconds:20}),scopes=recordScopes(f,{complete:()=>false});
  await f.engine.tick();await f.due(20000);assert.deepEqual(scopes,['full','full']);assert.equal(f.task.lastFullScanAt,undefined);
@@ -207,7 +215,8 @@ test('未设置扫描方式的旧任务每轮完整翻页',async t=>{
  assert.deepEqual(scopes,['full','full','full']);assert.equal(normalizeConfig({}).scanScope,'full');assert.equal(normalizeConfig({}).fullScanSeconds,null);
 });
 test('扫描方式和完整翻页间隔按范围校验',()=>{
- assert.equal(normalizeConfig({scanScope:'first-page'}).fullScanSeconds,20);
+ assert.equal(normalizeConfig({scanScope:'first-page'}).fullScanSeconds,10);
+ assert.equal(normalizeConfig({scanScope:'first-page',fullScanSeconds:20}).fullScanSeconds,20);
  assert.equal(normalizeConfig({scanScope:'first-page',fullScanSeconds:'10'}).fullScanSeconds,10);
  for(const fullScanSeconds of [9,3601,30.5,'x'])assert.throws(()=>normalizeConfig({scanScope:'first-page',fullScanSeconds}),/完整翻页间隔/);
  assert.throws(()=>normalizeConfig({scanScope:'page-1'}),/扫描方式/);

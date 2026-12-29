@@ -38,6 +38,41 @@ test('开机只提交一次并等待有卡运行，不进入新建流程', async
   assert.equal(f.task.state, 'completed'); assert.equal(f.task.result.gpuVerified, true); assert.equal(f.adapter.boots, 1);
 });
 
+test('维护暂停后只按原截止时间接续，保留缺卡统计和提醒间隔，不能越期续跑', async t => {
+  const f = bootFixture(t);
+  const { engine, task } = f, resumeUntil = task.deadlineAt;
+  f.adapter.current = source({ gpuAvailable: false });
+  await engine.tick();
+  const previous = { ...task.bootStats };
+  task.lastWaitReminderAt = 123;
+  engine.control(task, 'pause');
+  f.advance(60000);
+  assert.throws(() => engine.control(task, 'resume', { resumeUntil: resumeUntil + 1 }), /监测窗口/);
+  assert.equal(task.state, 'paused');
+  engine.control(task, 'resume', { resumeUntil });
+  assert.equal(task.deadlineAt, resumeUntil);
+  assert.deepEqual(task.bootStats, previous);
+  assert.equal(task.lastWaitReminderAt, 123);
+  assert.equal(task.state, 'watching');
+  engine.control(task, 'pause');
+  f.advance(task.config.timeoutMinutes * 60000);
+  assert.throws(() => engine.control(task, 'resume', { resumeUntil }), /监测窗口/);
+  assert.equal(task.state, 'paused');
+  assert.equal(f.adapter.boots, 0);
+});
+
+test('维护接续拒绝已提交的开机任务，不动回执，普通恢复只核对原机', async t => {
+  const f = bootFixture(t);
+  await f.engine.tick();
+  const receipt = f.task.operation.receipt;
+  f.engine.control(f.task, 'pause');
+  assert.throws(() => f.engine.control(f.task, 'resume', { resumeUntil: f.task.deadlineAt }), /监测窗口/);
+  assert.equal(f.task.operation.receipt, receipt);
+  f.engine.control(f.task, 'resume');
+  assert.equal(f.task.state, 'verifying');
+  assert.equal(f.adapter.boots, 1);
+});
+
 test('平台明确缺卡才清除提交记录并重试', async t => {
   const f = bootFixture(t);
   f.adapter.boot = async (_t, mark) => { mark(); f.adapter.boots++; return { noStock: true, message: '当前主机 GPU 不足' }; };
@@ -238,6 +273,20 @@ test('确认框出现后并行核验账号与按钮，核验中迟到的缺卡�
   } finally { clearTimeout(timeout); release.resolve(); }
   assert.equal((await result).noStock, true);
   assert.equal(f.confirmed, false);
+});
+
+test('组合限价仅对同一原主机且卡价和总价均达标的确认框放行', async () => {
+  for (const [rate, number, total, ok] of [[3.08, '11机', 3.08, true], [3.09, '11机', 3.08, false],
+    [null, '11机', 3.08, false], [3, '44机', 3.08, false], [3, '11机', 2.90, false]]) {
+    const f = adapterPage(), find = f.adapter.findInstanceRow;
+    Object.assign(f.task.config, { mode: 'clone', raceBoot: true, pricePolicy: 'limits', maxGpuHourly: 3.08, maxTotalHourly: total });
+    f.adapter.findInstanceRow = async () => ({ ...await find(), info: source({ hostNumber: '11机', gpuAvailable: null }) });
+    f.adapter.marketHosts = async () => ({ rows: [{ hostId: 'synthetic', hostNumber: number, model: 'RTX 4090',
+      region: '北京B区', pricePerHour: rate }] });
+    const result = await f.adapter.boot(f.task, f.mark);
+    assert.equal(f.confirmed, ok);
+    assert.equal(!!result.notSubmitted, !ok);
+  }
 });
 
 test('残留确认框不能被当成本轮结果，按钮重复不能确认', async () => {

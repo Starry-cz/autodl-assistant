@@ -577,7 +577,7 @@ export function createApplication({ runtimeDir = process.env.AUTODL_RUNTIME_DIR 
             if(rows)publishInstances(rows);
             // 源实例/余额查询期间可能有暂停或恢复请求；落盘前再次校验旧任务状态。
             const replaces = checkTaskSlot(config, replaceTaskId);
-            return store.create(config, { balanceCheck, replaces,ownerId:identity?.ownerId });
+            return store.create(config, { balanceCheck, replaces, ownerId:identity?.ownerId, resumeUntil:data.resumeUntil });
           };
           const task=await browserWork(create,{waitMs:browserWaitMs,verifyAfter:false});
           return json(res,201,{task});

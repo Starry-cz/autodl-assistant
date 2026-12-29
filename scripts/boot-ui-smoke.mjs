@@ -183,7 +183,8 @@ try {
   ]};
   for (const kind of ['boot','clone']) {
     app.store.patch(combo, {config:comboConfig, state:'attention', raceWinner:kind, operation:{...operation,kind}, monitor});
-    await page.evaluate(() => refresh());
+    // 刚切换胜出分支，不能让更早发出的后台轮询覆盖新快照。
+    await page.evaluate(() => refresh(true));
     await details.click();
     assert.match(await page.locator('#detail-state').textContent(), kind==='boot'?/组合 · 原实例开机/:/组合 · 同区克隆/);
     assert.equal(await page.locator('#manual-review').isVisible(), kind==='clone');
@@ -197,9 +198,20 @@ try {
     assert.equal(await page.locator('.task-sample-chart circle').count(), 1);
     await page.locator('#close-dialog').click();
   }
+  // 通过接口设置的价格边界应出现在详情中，不能误写为按无上限的实时报价。
+  const limited = {...comboConfig,pricePolicy:'limits',maxGpuHourly:3,maxTotalHourly:6,maxStorageDaily:1.5};
+  for (const branch of ['boot','clone']) {
+    app.store.patch(combo,{config:limited,state:'attention',raceWinner:branch,operation:{...operation,kind:branch}});
+    await page.evaluate(() => refresh(true));
+    await details.click();
+    const info = await page.locator('#detail-content .detail-grid').innerText();
+    assert.match(info, /组合限价.*单卡 ≤ ¥3.*合计 ≤ ¥6/s);
+    assert.match(info, branch==='boot' ? /原机沿用已有磁盘/ : /克隆磁盘 ≤ ¥1\.5/);
+    await page.locator('#close-dialog').click();
+  }
   // 即使独立的只读复核未找到新增实例，组合任务也不得暗示可以清除记录重试。
   app.store.patch(combo, {config:comboConfig, state:'attention', raceWinner:'clone', operation:{...operation,kind:'clone',stage:'click_started',receipt:null}});
-  await page.evaluate(() => refresh());
+  await page.evaluate(() => refresh(true));
   await details.click();
   assert.equal(await page.locator('#detail-content [data-command=resume]').textContent(), '继续自动核对');
   await page.locator('#manual-review summary').click();
@@ -263,6 +275,37 @@ try {
   assert.equal(marked, false);
   const bootTask = { config: { mode: 'boot', sourceId: 'synthetic001-abcdef01',
     regions: ['北京B区'], gpuModel: 'RTX 4090', gpuCount: 1 } };
+  // 后台请求一直未完成，实例列表先返回旧库存、再异步更新。不能拿旧行或备注中的 ID 开机。
+  const probe = new AutoDLBrowserAdapter(dir);
+  probe.page = await context.newPage();
+  probe.setSession('ready');
+  const fixture = await platformPage.locator('.instance-table').evaluate(el => el.outerHTML);
+  let pending, reads = 0;
+  await probe.page.route(listUrl, route => route.fulfill({ contentType: 'text/html',
+    body: `<!doctype html><meta charset="utf-8"><h2>容器实例</h2>${fixture}
+      <div class="el-loading-mask">读取中</div>
+      <script>
+        fetch('/synthetic-background');
+        const state = document.querySelector('#platform-status');
+        state.textContent = '已关机 GPU充足';
+        fetch('/api/v1/instance', {method:'POST'}).then(r => r.json()).then(() => setTimeout(() => {
+          state.textContent = '已关机 GPU不足';
+          document.querySelector('.el-loading-mask').remove();
+        }, 220));
+      </script>` }));
+  await probe.page.route('https://www.autodl.com/synthetic-background', route => { pending = route; });
+  await probe.page.route('https://www.autodl.com/api/v1/instance', route => {
+    reads++;
+    return route.fulfill({ json: { code: 'Success', data: { list: [{ uuid: bootTask.config.sourceId, status: 'shutdown' }] } } });
+  });
+  const started = Date.now();
+  const stopped = await probe.inspectBoot(bootTask, {});
+  assert.equal(stopped.gpuAvailable, false);
+  assert.equal(stopped.id, bootTask.config.sourceId);
+  assert.equal(reads, 1);
+  assert.ok(Date.now() - started < 5000, '目标已加载时不能被无关的长请求拖到 12 秒超时');
+  await pending.abort();
+  await probe.page.close();
   for (const kind of ['el-dialog', 'el-message']) {
     const before = loads, inspection = {};
     const initial = await platform.inspectBoot(bootTask, inspection);

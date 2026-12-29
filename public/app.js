@@ -67,8 +67,8 @@ function renderSchedule(connected = true) {
   limit.disabled = field.disabled || !adjustable || selected?.mode !== 'parallel';
   if (selected?.maxParallel) limit.value = String(selected.maxParallel);
   const message = !connected ? '本地服务已断开' : !scheduler ? '当前后台不支持切换' : savingSchedule ? '正在保存…'
-    : scheduler.mode === 'serial' ? '一次查一个任务的库存，查完就轮到下一个。'
-    : `最多 ${scheduler.maxParallel} 个任务同时找卡，其余的按顺序依次找卡。找到卡后，选了「自动执行」的任务会依次下单。`;
+    : scheduler.mode === 'serial' ? '按顺序逐个查库存。'
+    : `最多 ${scheduler.maxParallel} 项同时查库存，自动下单依次执行。`;
   if (status.textContent !== message) status.textContent = message;
 }
 async function saveSchedule(event) {
@@ -233,6 +233,11 @@ $('#task-form').elements.experimentSlot.addEventListener('change', () => {
   renderExperimentField();
 });
 // 登录后的首次同步由账号页统一串行安排，避免多个页面同时争用专用浏览器。
+function updateScanSummary(){
+  const {scanScope,fullScanSeconds}=$('#task-form').elements;
+  $('#scan-options summary small').textContent=scanScope.value==='full'?'每轮完整翻页':
+    fullScanSeconds.validity.valid&&fullScanSeconds.value?`首页优先 · 约每 ${fullScanSeconds.value} 秒完整翻页`:'首页优先';
+}
 function updateForm(){
   const form=$('#task-form'),execute=form.elements.action.value==='execute',boot=currentMode==='boot';
   $('#consent-label').classList.toggle('hidden',!execute);
@@ -267,6 +272,7 @@ function updateForm(){
   $('#submit-task').innerHTML=(boot?(execute?'开始监测并开机':'监测原实例 GPU'):(execute?'开始抢卡':'开始库存监测'))+' <span>→</span>';
   $('#task-footnote').textContent=boot?'暂停监测不会关闭云端实例。':'';
   form.elements.fullScanSeconds.disabled=boot||form.elements.scanScope.value!=='first-page';
+  updateScanSummary();
   updateGpuSelection();
   window.updateAccountForm?.();
   window.renderAccount?.();
@@ -340,16 +346,37 @@ function renderRemovedSubmissions(){
   $('#removed-count').textContent=records.length;
   replaceKeeping($('#removed-list'),records.map(r=>`<div><span>${esc(r.name)} · ${esc(modeLabel(r.mode))}</span><button type="button" class="text-button" data-command="restore" data-id="${esc(r.id)}">找回核对记录</button></div>`).join(''));
 }
+function taskCard(t){
+  const c=t.config,branch=winningBranch(t);
+  // 默认名称已有任务类型和型号。自定义名称及已选定的组合分支仍需标明操作类型。
+  const namedModel=c.name?.endsWith(' · '+c.gpuModel);
+  const namedMode=c.name===(c.raceBoot?'原机或同区克隆':modeLabel(c.mode))+' · '+c.gpuModel;
+  const meta=[namedMode&&!(c.raceBoot&&branch)?experimentLabel(c):taskModeLabel(t),
+    namedModel?`${c.gpuCount} 张`:`${c.gpuModel} × ${c.gpuCount}`,c.regions.join(' / '),taskCuda(t)];
+  const completed=branch==='clone'?(c.copyDataDisk!==false?'数据盘复制完成，目标 GPU 实例已运行':'系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）'):branch==='boot'?'原实例已确认有卡运行':'目标 GPU 实例已运行';
+  // 扫描范围、分页耗时已在日志中记录，监测时卡片仅保留库存和需要处理的情况。
+  const error=t.lastError||t.balanceLow?.message;
+  const progress=t.state==='completed'?completed:error||((t.operation||t.state==='verifying')&&t.lastProgress);
+  const strategy=c.mode==='boot'?'':c.scanScope==='first-page'?`约每 ${c.fullScanSeconds} 秒翻页`:'每轮完整翻页';
+  return `<article class="task-card" data-task-id="${esc(t.id)}">
+    <div class="task-top"><h3 title="${esc(c.name)}">${esc(c.name)}</h3>${badge(t.state,branch)}</div>
+    <div class="task-meta">${meta.filter(Boolean).map(value=>`<span>${esc(value)}</span>`).join('')}</div>
+    ${progress?`<div class="task-progress${error&&t.state!=='completed'?' error':''}">${esc(progress)}</div>`:''}
+    ${window.taskMonitor.summary(t,true)}
+    ${t.result?.id?`<small class="task-instance">实例 ${esc(t.result.id)}</small>`:''}
+    <div class="task-bottom">
+      <small title="${esc(scanLabel(c))}"><span>已查 ${esc(t.attempts)} 次</span><span>间隔 ${esc(c.pollSeconds)} 秒</span>${strategy?`<span>${esc(strategy)}</span>`:''}</small>
+      <div class="task-buttons">${taskActions(t)}</div>
+    </div>
+  </article>`;
+}
 function renderTasks(){
   const tasks=appState.tasks;
   $('#metric-active').textContent=tasks.filter(t=>ACTIVE.includes(t.state)).length;
   $('#metric-done').textContent=tasks.filter(t=>t.state==='completed').length;
   $('#metric-attention').textContent=tasks.filter(t=>['attention','reconciling'].includes(t.state)).length;
   $('#task-count').textContent=tasks.length;
-  const html=tasks.length?tasks.map(t=>{
-    const c=t.config,branch=winningBranch(t),progress=t.state==='completed'?(branch==='clone'?(c.copyDataDisk!==false?'数据盘复制完成，目标 GPU 实例已运行':'系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）'):branch==='boot'?'原实例已确认有卡运行':'目标 GPU 实例已运行'):(t.lastError || t.balanceLow?.message || t.lastProgress || t.lastScan?.summary || '等待资源检查');
-    return `<article class="task-card" data-task-id="${esc(t.id)}"><div class="task-top"><h3 title="${esc(c.name)}">${esc(c.name)}</h3>${badge(t.state,winningBranch(t))}</div><div class="task-meta"><span>${taskModeLabel(t)}</span><span>${esc(c.gpuModel)} × ${c.gpuCount}</span><span>${esc(c.regions.join(' / '))}</span><span>${esc(taskCuda(t))}</span></div><div class="task-progress${t.lastError||t.balanceLow?' error':''}">${esc(progress)}</div>${window.taskMonitor.summary(t)}<div class="task-bottom"><small>检查 ${t.attempts} 次 · ${c.pollSeconds}s 间隔 · ${esc(scanLabel(c))}<br>${t.result?.id?`实例 ${esc(t.result.id)}`:`更新于 ${time(t.updatedAt)}`}</small><div class="task-buttons">${taskActions(t)}</div></div></article>`;
-  }).join(''):`<div class="empty"><div class="empty-icon">◫</div><h3>暂无任务</h3><p>配置任务后开始监测。</p></div>`;
+  const html=tasks.length?tasks.map(taskCard).join(''):`<div class="empty"><div class="empty-icon">◫</div><h3>暂无任务</h3><p>配置任务后开始监测。</p></div>`;
   replaceKeeping($('#tasks'),html);
   renderRemovedSubmissions();
   window.taskMonitor.tick();
@@ -402,7 +429,10 @@ function renderDetail(){
   if($('#task-dialog').contains(document.activeElement)&&['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName))return;
   $('#detail-title').textContent=[c.name,experimentLabel(c)].filter(Boolean).join(' · ');
   const branch = winningBranch(t);
-  const html=`<div id="detail-state">${badge(t.state,branch)} ${c.raceBoot?taskModeLabel(t)+' · ':''}${c.action==='execute'?'发现后自动提交':'仅监测通知'}</div><div class="detail-grid"><div><small>资源条件</small>${esc(c.gpuModel)} × ${c.gpuCount} / ${esc(taskCuda(t))}<br>${esc(c.regions.join('、'))}<br>${c.pollSeconds}s 检查间隔 · ${esc(scanLabel(c))}</div><div><small>${branch==='boot'?'原实例计费':c.raceBoot&&!branch?'组合计费':c.pricePolicy==='official'?'平台报价':'单价边界'}</small>${branch==='boot'?'沿用原实例计费方式，价格请在 AutoDL 确认。':c.raceBoot&&!branch?'原实例沿用原计费方式；同区克隆按提交时的平台报价创建并开机，原实例保留。':c.pricePolicy==='official'?(t.quote?`按平台报价：单卡 ¥${esc(t.quote.host?.price)}/时<br>配置 ¥${esc(t.quote.hourly)}/时，磁盘 ¥${esc(t.quote.storageDaily)}/日`:'按提交时的平台报价，等待完整报价'):`单卡 ≤ ¥${esc(c.maxGpuHourly)}/时<br>配置总价 ≤ ¥${esc(c.maxTotalHourly)}/时，磁盘 ≤ ¥${esc(c.maxStorageDaily)}/日`}</div><div><small>${branch==='boot'?'要开机的原实例':c.mode==='clone'?'源实例':'基础镜像'}</small>${esc(c.mode!=='create'?c.sourceId:c.imagePath.join(' / ')||'待核对')}${branch==='clone'?(t.source?'<br>源实例 '+esc(t.source.gpuModel||'型号未知')+' × '+esc(t.source.gpuCount??'?')+' · '+esc(t.source.sourceCuda?'CUDA '+t.source.sourceCuda:'CUDA 待读取')+'（只读）':'')+'<br>'+(c.copyDataDisk!==false?'含数据盘复制':'仅系统盘，未复制数据盘'):''}</div><div><small>提交状态</small>${t.operation?esc({intent:'操作意图已保存',click_started:t.state==='verifying'?'已点击，正在自动核对结果':'已点击，结果待核对',accepted:t.state==='completed'?'已确认实例运行':'平台已受理'}[t.operation.stage]||t.operation.stage):'尚未提交'}<br>${t.operation?.receipt?.instanceId?esc(t.operation.receipt.instanceId):''}</div></div>${t.balanceCheck?.pendingQuote?'<p class="dialog-note">等待完整报价后核对余额。</p>':t.balanceCheck?`<p class="dialog-note">最近余额预检：可用 ¥${esc(t.balanceCheck.available)} / 所需 ¥${esc(t.balanceCheck.required)}，按${t.balanceCheck.basis==='limits'?'价格上限':'实际报价'}及预计 ${esc(t.balanceCheck.hours)} 小时估算，${t.balanceCheck.includeVouchers?'含':'不含'}代金券。预检于 ${time(t.balanceCheck.checkedAt,true)}。</p>`:''}${t.lastError?`<div class="notice">${esc(t.lastError)}</div>`:''}${(t.hostCooldowns||[]).some(r=>r.until>appState.now)?`<p class="dialog-note">暂缓重试的主机：${(t.hostCooldowns||[]).filter(r=>r.until>appState.now).map(r=>esc(r.hostNumber||r.hostId)+' 约 '+Math.max(1,Math.ceil((r.until-appState.now)/60000))+' 分钟后，'+esc(r.reason)).join('；')}</p>`:''}${t.quote&&branch!=='boot'?`<p class="dialog-note">最后报价：配置 ¥${t.quote.hourly}/时，磁盘 ¥${t.quote.storageDaily}/日，额外扩容 ${t.quote.extraDiskGB} GB。实际费用按运行时长计费，需自行关机。</p>`:''}<div class="detail-actions">${taskActions(t,true)}</div>${manualReview(t,branch)}${window.taskMonitor.history(t)}<div class="logs"><div class="logs-heading"><h3>运行日志 <span class="count">${t.logs.length}</span></h3><button type="button" class="button small" data-export-logs="${esc(t.id)}">导出日志</button></div><div class="log-list">${[...t.logs].reverse().map(l=>`<div class="log ${esc(l.level)}" data-key="${esc(l.at+':'+l.message.slice(0,40))}"><time>${time(l.at)}</time><span>${esc(l.message)}</span></div>`).join('')}</div></div>`;
+  // 本地接口建立的限价组合也要展示实际边界，原机分支没有新增磁盘费用。
+  const raceLimits = c.raceBoot && c.pricePolicy === 'limits'
+    ? `单卡 ≤ ¥${esc(c.maxGpuHourly)}/时，合计 ≤ ¥${esc(c.maxTotalHourly)}/时<br>${branch==='boot'?'原机沿用已有磁盘':'克隆磁盘 ≤ ¥'+esc(c.maxStorageDaily)+'/日'}` : '';
+  const html=`<div id="detail-state">${badge(t.state,branch)} ${c.raceBoot?taskModeLabel(t)+' · ':''}${c.action==='execute'?'发现后自动提交':'仅监测通知'}</div><div class="detail-grid"><div><small>资源条件</small>${esc(c.gpuModel)} × ${c.gpuCount} / ${esc(taskCuda(t))}<br>${esc(c.regions.join('、'))}<br>${c.pollSeconds}s 检查间隔 · ${esc(scanLabel(c))}</div><div><small>${raceLimits?'组合限价':branch==='boot'?'原实例计费':c.raceBoot&&!branch?'组合计费':c.pricePolicy==='official'?'平台报价':'单价边界'}</small>${raceLimits || (branch==='boot'?'沿用原实例计费方式，价格请在 AutoDL 确认。':c.raceBoot&&!branch?'原实例沿用原计费方式；同区克隆按提交时的平台报价创建并开机，原实例保留。':c.pricePolicy==='official'?(t.quote?`按平台报价：单卡 ¥${esc(t.quote.host?.price)}/时<br>配置 ¥${esc(t.quote.hourly)}/时，磁盘 ¥${esc(t.quote.storageDaily)}/日`:'按提交时的平台报价，等待完整报价'):`单卡 ≤ ¥${esc(c.maxGpuHourly)}/时<br>配置总价 ≤ ¥${esc(c.maxTotalHourly)}/时，磁盘 ≤ ¥${esc(c.maxStorageDaily)}/日`)}</div><div><small>${branch==='boot'?'要开机的原实例':c.mode==='clone'?'源实例':'基础镜像'}</small>${esc(c.mode!=='create'?c.sourceId:c.imagePath.join(' / ')||'待核对')}${branch==='clone'?(t.source?'<br>源实例 '+esc(t.source.gpuModel||'型号未知')+' × '+esc(t.source.gpuCount??'?')+' · '+esc(t.source.sourceCuda?'CUDA '+t.source.sourceCuda:'CUDA 待读取')+'（只读）':'')+'<br>'+(c.copyDataDisk!==false?'含数据盘复制':'仅系统盘，未复制数据盘'):''}</div><div><small>提交状态</small>${t.operation?esc({intent:'操作意图已保存',click_started:t.state==='verifying'?'已点击，正在自动核对结果':'已点击，结果待核对',accepted:t.state==='completed'?'已确认实例运行':'平台已受理'}[t.operation.stage]||t.operation.stage):'尚未提交'}<br>${t.operation?.receipt?.instanceId?esc(t.operation.receipt.instanceId):''}</div></div>${t.balanceCheck?.pendingQuote?'<p class="dialog-note">等待完整报价后核对余额。</p>':t.balanceCheck?`<p class="dialog-note">最近余额预检：可用 ¥${esc(t.balanceCheck.available)} / 所需 ¥${esc(t.balanceCheck.required)}，按${t.balanceCheck.basis==='limits'?'价格上限':'实际报价'}及预计 ${esc(t.balanceCheck.hours)} 小时估算，${t.balanceCheck.includeVouchers?'含':'不含'}代金券。预检于 ${time(t.balanceCheck.checkedAt,true)}。</p>`:''}${t.lastError?`<div class="notice">${esc(t.lastError)}</div>`:''}${(t.hostCooldowns||[]).some(r=>r.until>appState.now)?`<p class="dialog-note">暂缓重试的主机：${(t.hostCooldowns||[]).filter(r=>r.until>appState.now).map(r=>esc(r.hostNumber||r.hostId)+' 约 '+Math.max(1,Math.ceil((r.until-appState.now)/60000))+' 分钟后，'+esc(r.reason)).join('；')}</p>`:''}${t.quote&&branch!=='boot'?`<p class="dialog-note">最后报价：配置 ¥${t.quote.hourly}/时，磁盘 ¥${t.quote.storageDaily}/日，额外扩容 ${t.quote.extraDiskGB} GB。实际费用按运行时长计费，需自行关机。</p>`:''}<div class="detail-actions">${taskActions(t,true)}</div>${manualReview(t,branch)}${window.taskMonitor.history(t)}<div class="logs"><div class="logs-heading"><h3>运行日志 <span class="count">${t.logs.length}</span></h3><button type="button" class="button small" data-export-logs="${esc(t.id)}">导出日志</button></div><div class="log-list">${[...t.logs].reverse().map(l=>`<div class="log ${esc(l.level)}" data-key="${esc(l.at+':'+l.message.slice(0,40))}"><time>${time(l.at)}</time><span>${esc(l.message)}</span></div>`).join('')}</div></div>`;
   const content=$('#detail-content');if(content.dataset.html===html)return;
   // 记下日志区里看到的第一条，重写后把它放回同一位置；位于最上方时保持在最上方，便于看到新日志。
   const dialog=$('#task-dialog'),oldList=content.querySelector('.log-list'),dialogTop=dialog.scrollTop;
@@ -593,6 +623,7 @@ window.applyMarketSelection=({model,region})=>{
   $('#resource-fields').scrollIntoView({block:'start'});toast('已填入资源条件，请选择提醒或自动执行并核对配置。');
 };
 $('#task-form').elements.scanScope.addEventListener('change',updateForm);
+$('#task-form').elements.fullScanSeconds.addEventListener('input',updateScanSummary);
 $('#task-form').elements.gpuModel.addEventListener('change',()=>{keepGpuModel($('#task-form').elements.gpuModel.value);updateGpuSelection();});
 $('#regions').addEventListener('change',renderModelCatalog);
 $('#sync-gpus').addEventListener('click',()=>void syncGpuCatalog());

@@ -77,6 +77,23 @@ test('HTTP 原实例开机须确认费用，未确认时不落任务', async t =
 
 const raceConfig = (extra = {}) => requestConfig({ mode: 'clone', raceBoot: true, pricePolicy: 'official', ...extra });
 
+test('限价组合只原子替换未提交的原机任务，不延长原有监测时间', async t => {
+  const f = await fixture(t);
+  const { task } = await (await f.request('/api/tasks', requestConfig())).json();
+  await f.request('/api/tasks/' + task.id + '/pause', {});
+  const config = raceConfig({ pricePolicy:'limits', maxGpuHourly:3.08, maxTotalHourly:3.08, maxStorageDaily:1.33,
+    copyDataDisk:true, replaceTaskId:task.id, resumeUntil:task.deadlineAt });
+  assert.equal((await f.request('/api/tasks', { ...config, resumeUntil: task.deadlineAt + 1 })).status, 409);
+  const result = await f.request('/api/tasks', config);
+  assert.equal(result.status, 201);
+  const created = (await result.json()).task;
+  assert.equal(created.deadlineAt, task.deadlineAt);
+  assert.equal(created.config.maxStorageDaily, 1.33);
+  assert.equal(created.config.maxGpuHourly, 3.08);
+  assert.equal(created.config.copyDataDisk, true);
+  assert.equal(f.app.store.get(task.id).state, 'cancelled');
+});
+
 test('组合抢卡只接受已关机原实例的规格和明确授权的计费方式', async t => {
   const f = await fixture(t);
   for (const extra of [{ raceBoot: 'true' }, { mode: 'boot' }, { paidConsent: false },

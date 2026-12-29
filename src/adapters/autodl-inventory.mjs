@@ -164,14 +164,17 @@ export function inventoryRegions(rows, requested = REGIONS) {
   });
 }
 
-// 只有精确型号的完整、有效零库存证据才能省略主机读取；缺项、歧义和未知值仍需进入 DOM 核验。
-export function catalogRegionHasNoStock(row, model) {
-  if (!row || row.missing || row.disabled || row.error) return false;
+// 只有精确型号的完整有效库存才能用于预筛；缺项、歧义和未知值仍需进入 DOM 核验。
+export function catalogRegionStock(row, model) {
+  if (!row || row.missing || row.disabled || row.error) return null;
   const models = (row.models || []).filter(item => gpuKey(item.model) === gpuKey(model));
-  if (models.length !== 1) return false;
+  if (models.length !== 1) return null;
   const stock = models[0];
-  return Number.isInteger(stock.available) && Number.isInteger(stock.total)
-    && stock.total >= 0 && stock.available === 0;
+  return !stock.disabled && Number.isSafeInteger(stock.available) && Number.isSafeInteger(stock.total)
+    && stock.available >= 0 && stock.available <= stock.total ? stock : null;
+}
+export function catalogRegionHasNoStock(row, model) {
+  return catalogRegionStock(row, model)?.available === 0;
 }
 
 async function collectGpuCatalog(adapter, regions, { strict = false } = {}) {

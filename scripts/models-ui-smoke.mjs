@@ -75,14 +75,18 @@ try {
   for (const value of ['-1', '0', '0.5', String(POLL_SECONDS.max+1), '20.5']) { await poll.fill(value); assert.equal(await poll.evaluate(input => input.validity.valid), false); }
   for (const value of [String(POLL_SECONDS.min), '3', '5', '9', '10', '14', String(POLL_SECONDS.max)]) { await poll.fill(value); assert.equal(await poll.evaluate(input => input.validity.valid), true); }
   await poll.fill('10');
-  // 扫描范围：新表单默认首页优先＋20秒完整翻页；切到每轮完整翻页时不提交间隔。
+  // 扫描范围：新表单默认首页优先＋10秒完整翻页；切到每轮完整翻页时不提交间隔。
   await page.locator('#scan-options > summary').click();
   const scope = form.locator('[name=scanScope]'), fullScan = form.locator('[name=fullScanSeconds]');
-  assert.equal(await scope.inputValue(), 'first-page'); assert.equal(await fullScan.inputValue(), '20'); assert.equal(await fullScan.isDisabled(), false);
+  assert.equal(await scope.inputValue(), 'first-page'); assert.equal(await fullScan.inputValue(), '10'); assert.equal(await fullScan.isDisabled(), false);
   await scope.selectOption('full'); assert.equal(await fullScan.isDisabled(), true);
+  const scanSummary = page.locator('#scan-options summary small');
+  assert.equal(await scanSummary.innerText(), '每轮完整翻页');
   await scope.selectOption('first-page'); assert.equal(await fullScan.isDisabled(), false);
+  await fullScan.fill('20'); assert.match(await scanSummary.innerText(), /每 20 秒完整翻页/);
   for (const value of ['9', '3601', '30.5']) { await fullScan.fill(value); assert.equal(await fullScan.evaluate(input => input.validity.valid), false); }
-  await fullScan.fill('20');
+  await fullScan.fill('10');
+  assert.match(await scanSummary.innerText(), /每 10 秒完整翻页/);
   assert.equal(await model.inputValue(), '');
   assert.equal(await model.evaluate(input => input.validity.valueMissing), true);
   assert.equal(await custom.isDisabled(), true);
@@ -123,7 +127,7 @@ try {
   assert.equal(app.store.tasks()[0].config.gpuCount, 2);
   assert.equal(app.store.tasks()[0].config.pollSeconds, 10);
   assert.equal(app.store.tasks()[0].config.scanScope, 'first-page');
-  assert.equal(app.store.tasks()[0].config.fullScanSeconds, 20);
+  assert.equal(app.store.tasks()[0].config.fullScanSeconds, 10);
   assert.equal(app.store.tasks()[0].config.action, 'observe');
 
   // 重新同步后型号从所选地区消失时，保留用户原来的型号并标明，不悄悄改成另一张卡。
@@ -202,8 +206,8 @@ try {
   assert.deepEqual(saved.tasks.map(task => task.config.gpuModel), posts.map(post => post.gpuModel).reverse());
   assert.deepEqual(posts.map(post => post.pollSeconds), ['10','3','3','3']);
   assert.deepEqual(saved.tasks.map(task => task.config.pollSeconds), [3,3,3,10]);
-  assert.equal(posts.every(post => post.scanScope === 'first-page' && post.fullScanSeconds === '20' && post.action === 'observe'), true);
-  assert.equal(saved.tasks.every(task => task.config.scanScope === 'first-page' && task.config.fullScanSeconds === 20), true);
+  assert.equal(posts.every(post => post.scanScope === 'first-page' && post.fullScanSeconds === '10' && post.action === 'observe'), true);
+  assert.equal(saved.tasks.every(task => task.config.scanScope === 'first-page' && task.config.fullScanSeconds === 10), true);
   assert.equal(app.store.tasks().every(task => task.state === 'queued' && !task.operation), true);
 
   // 长名称和窄屏仍可阅读，不引起整页横向滚动；两种模式均检查。
@@ -363,7 +367,7 @@ try {
   }
   assert.equal(checkboxResults.filter(result => result.outcome === 'wrong-pass').length, 0);
   assert.equal(forbiddenCalls, 0); assert.deepEqual(blocked, []); assert.deepEqual(errors, []);
-  console.log('型号页面回归通过：默认自动创建并要求费用授权、10秒检查与20秒完整翻页默认值；按地区同步官方型号（只列所选地区、加选地区合集、重新同步后保留原选择）、新建/克隆型号与自定义、必选校验、轮询/扫描范围/模式切换保留、实际请求与落盘、18种模式/宽度布局，以及本地浏览器型号筛选、按地区读取型号目录和表格解析；' + checkboxResults.length + '个合成复选框场景（' + checkboxResults.filter(result => result.outcome === 'pass').length + '个按要求生效，' + checkboxResults.filter(result => result.outcome === 'fail').length + '个按预期安全停止，0个误报成功）。临时目录、引擎未启动，无真实登录、监测、租卡、通知或模型调用。');
+  console.log('型号页面回归通过：默认自动创建并要求费用授权、10秒检查与10秒完整翻页默认值；按地区同步官方型号（只列所选地区、加选地区合集、重新同步后保留原选择）、新建/克隆型号与自定义、必选校验、轮询/扫描范围/模式切换保留、实际请求与落盘、18种模式/宽度布局，以及本地浏览器型号筛选、按地区读取型号目录和表格解析；' + checkboxResults.length + '个合成复选框场景（' + checkboxResults.filter(result => result.outcome === 'pass').length + '个按要求生效，' + checkboxResults.filter(result => result.outcome === 'fail').length + '个按预期安全停止，0个误报成功）。临时目录、引擎未启动，无真实登录、监测、租卡、通知或模型调用。');
 } finally {
   await browser?.close(); await app?.close();
   const resolved = path.resolve(dir), parent = path.resolve(os.tmpdir()) + path.sep;

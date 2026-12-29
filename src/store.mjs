@@ -113,17 +113,20 @@ export class Store {
     for (const n of previous.notifications) if (n.taskId === task.id) n.removed = true;
     return retained;
   }
-  create(config, { balanceCheck = null, replaces = null, ownerId = null } = {}) {
+  create(config, { balanceCheck = null, replaces = null, ownerId = null, resumeUntil } = {}) {
     if (replaces && (!this.data.tasks.includes(replaces) || !canReplaceTask(replaces) || !sameTaskResource(replaces, config)))
       fail('TASK_CHANGED', '旧任务状态已变化，请重新检查后再重建', { status: 409 });
     const now = this.clock(), previous = replaces ? { ...replaces } : null;
+    if (resumeUntil !== undefined && (!replaces || !Number.isFinite(resumeUntil) || resumeUntil !== replaces.deadlineAt
+      || resumeUntil <= now || resumeUntil > now + config.timeoutMinutes * 60000))
+      fail('TASK_CHANGED', '只能沿用同一资源未过期的原任务截止时间', { status: 409 });
     const prior = (this.data.deletedRejections || []).filter(r => r.ownerId === (ownerId || undefined)
       && now - r.rejection.at < REJECTION_KEEP_MS && sameTaskResource(r, config)).map(r => r.rejection);
     const task = {
       id: randomUUID(), config, state: 'queued', createdAt: now, updatedAt: now,
       // 账号归属与任务一次落盘，切换账号后不会误用另一账号的任务。
       ...(ownerId ? { ownerId } : {}),
-      deadlineAt: now + config.timeoutMinutes * 60000, nextCheckAt: now,
+      deadlineAt: resumeUntil ?? now + config.timeoutMinutes * 60000, nextCheckAt: now,
       attempts: 0, errors: 0, logs: [{ at: now, level: 'info', message: '任务已建立，等待首次检查' }], operation: null, result: null,
       monitor: emptyMonitor(),
       ...(balanceCheck ? { balanceCheck } : {}), ...(replaces ? { replacesTaskId: replaces.id } : {}),

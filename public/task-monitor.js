@@ -8,12 +8,14 @@
   const scopeLabel = scope => ({ target: '原实例', 'first-page': '首页已读范围', full: '完整扫描范围' }[scope] || '读取范围未确认');
   const samplesOf = task => (task.monitor?.samples || []).slice(-60);
 
-  function reading(sample) {
+  function reading(sample, compact = false) {
     if (!sample) return '未采样';
     if (sample.status === 'error') return '检查失败';
     if (sample.kind === 'boot') return sample.status !== 'ok' ? 'GPU 待确认' : sample.gpuAvailable === true ? 'GPU 充足' : sample.gpuAvailable === false ? 'GPU 不足' : 'GPU 待确认';
     if (sample.complete && sample.status === 'ok' && Number.isFinite(sample.available))
-      return '空闲 ' + number(sample.available) + (Number.isFinite(sample.total) ? ' / ' + number(sample.total) : '') + ' 张 · ' + scopeLabel(sample.scope);
+      return '空闲 ' + number(sample.available) + (Number.isFinite(sample.total) ? ' / ' + number(sample.total) : '') + ' 张 · ' + (compact ? '已查全部' : scopeLabel(sample.scope));
+    if (compact && Number.isFinite(sample.knownAvailable))
+      return '空闲 ' + number(sample.knownAvailable) + ' 张 · ' + (sample.scope === 'first-page' ? '仅首页' : '未查完');
     if (Number.isFinite(sample.knownAvailable)) return '已读空卡 ' + number(sample.knownAvailable) + ' 张 · ' + scopeLabel(sample.scope) + '（未完整）';
     return '库存待确认 · ' + scopeLabel(sample.scope);
   }
@@ -28,17 +30,17 @@
     return seconds > 0 ? '下次检查 ' + seconds + ' 秒' : '等待检查';
   }
 
-  function summary(task) {
+  function summary(task, compact = false) {
     const samples = samplesOf(task), sample = samples.at(-1), checkedAt = task.monitor?.lastCheckedAt || sample?.at;
-    const latest = (label, value) => '<span>' + label + ' <strong data-monitor-latest title="' + esc(value?.note || '') + '">' + esc(reading(value)) + '</strong></span>';
+    const latest = (label, value) => '<span>' + label + ' <strong data-monitor-latest title="' + esc([value?.at && time(value.at),value?.note].filter(Boolean).join(' · ')) + '">' + esc(reading(value, compact)) + '</strong></span>';
     // 组合任务的原机读数是有卡状态，不能和同区市场的空卡张数混用。
     const inventory = task.config.raceBoot
       ? latest('原实例', samples.findLast(item => item.kind === 'boot')) + latest('同区库存', samples.findLast(item => item.kind === 'market'))
       : latest('最近库存', sample);
     // 占位文字固定，倒计时由 tick 单独写入，避免每两秒改变整个任务卡的 HTML 签名。
-    return '<div class="task-monitor-summary">' + inventory
+    return '<div class="task-monitor-summary">' + inventory + '<span class="task-monitor-time">'
       + '<span>上次检查 <time data-monitor-checked title="' + esc(checkedAt ? time(checkedAt, true) : '尚未检查') + '">' + (checkedAt ? time(checkedAt) : '—') + '</time></span>'
-      + '<span class="task-next-check" data-task-countdown="' + esc(task.id) + '" data-next="' + esc(task.nextCheckAt ?? '') + '">—</span></div>';
+      + '<span class="task-next-check" data-task-countdown="' + esc(task.id) + '" data-next="' + esc(task.nextCheckAt ?? '') + '">—</span></span></div>';
   }
 
   function pointValue(sample, boot) {

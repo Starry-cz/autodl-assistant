@@ -32,6 +32,23 @@ function restart(t, f) {
   return { store, engine, task: store.get(f.task.id) };
 }
 
+test('限价组合在同区没有候选时仍探测未知的原机库存，提交后只核对原机', async t => {
+  const f = raceFixture(t, { pricePolicy: 'limits', maxGpuHourly: 3.08, maxTotalHourly: 3.08, maxStorageDaily: 1.33 });
+  f.adapter.inspectBoot = async (_task, inspection) => {
+    inspection.row = {};
+    return original({ gpuAvailable: null });
+  };
+  f.adapter.probe = async () => ({ hosts: [], complete: true, catalogOnly: true });
+  await f.engine.tick();
+  assert.equal(f.calls.bootClicks, 1);
+  assert.equal(f.task.operation.kind, 'boot');
+  assert.equal(f.calls.cloneClicks, 0);
+  f.adapter.inspectBoot = async () => original({ stopped: false, running: true });
+  await f.due();
+  assert.equal(f.task.state, 'completed');
+  assert.equal(f.calls.bootClicks, 1);
+});
+
 test('两边都有卡时只开原机，一轮只读取一次原机，持久化 boot 执行权', async t => {
   const f = raceFixture(t); f.adapter.current = original({ gpuAvailable: true });
   await f.engine.tick();

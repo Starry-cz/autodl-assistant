@@ -124,7 +124,7 @@
               <p class="hint">预览有效期 60 秒，以提交时报价为准。</p>
             </section>
             </div></details></div>
-        <div id="scan-fields"><details id="scan-options" class="option-group"><summary><span>扫描策略</span><small>首页优先 · 20 秒完整翻页</small></summary><div class="option-body"><div class="field-grid"><label>每轮扫描范围<select name="scanScope" aria-describedby="scan-hint"><option value="first-page" selected>首页优先，定期完整翻页</option><option value="full">每轮完整翻页</option></select></label><label>完整翻页间隔 <span class="unit">秒</span><input name="fullScanSeconds" type="number" min="10" max="3600" step="1" value="20" required aria-describedby="scan-hint"></label></div>
+        <div id="scan-fields"><details id="scan-options" class="option-group"><summary><span>扫描策略</span><small>首页优先 · 约每 10 秒完整翻页</small></summary><div class="option-body"><div class="field-grid"><label>每轮扫描范围<select name="scanScope" aria-describedby="scan-hint"><option value="first-page" selected>首页优先，定期完整翻页</option><option value="full">每轮完整翻页</option></select></label><label>完整翻页间隔 <span class="unit">秒</span><input name="fullScanSeconds" type="number" min="10" max="3600" step="1" value="10" required aria-describedby="scan-hint"></label></div>
             <p id="scan-hint" class="hint">首页优先响应更快；后页资源按完整翻页间隔检查。</p>
             </div></details></div>
         <div id="balance-fields"><details id="balance-options" class="option-group"><summary><span>余额保护</span></summary><div class="option-body">

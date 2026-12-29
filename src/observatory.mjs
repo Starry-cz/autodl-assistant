@@ -37,6 +37,7 @@ export function billingRange(now, days = OBSERVATORY_BILL_DAYS) {
 }
 
 const STATUS = { running: '运行中', shutdown: '已关机', starting: '开机中', shutting_down: '关机中',
+  shutdown_cloning: '已关机，克隆中',
   shutdown_by_starting_error: '开机失败，已关机', shutdown_by_running_error: '运行异常，已关机' };
 const stoppedStates = new Set(['shutdown', 'shutdown_by_starting_error', 'shutdown_by_running_error']);
 

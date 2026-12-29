@@ -1,6 +1,6 @@
 {
   "name": "autodl-gpu-watch",
-  "version": "2.2.4",
+  "version": "2.2.5",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -39,6 +39,7 @@
     "test:updates-ui": "node scripts/updates-ui-smoke.mjs",
     "test:notifications-ui": "node scripts/notification-test-ui-smoke.mjs",
     "test:task-monitor-ui": "node scripts/task-monitor-ui-smoke.mjs",
+    "test:pagination": "node scripts/pagination-smoke.mjs",
     "test:parallel-inventory": "node scripts/parallel-inventory-smoke.mjs",
     "test:task-precheck": "node scripts/task-precheck-smoke.mjs"
   },

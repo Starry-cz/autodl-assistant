@@ -113,6 +113,18 @@ test('页面只勾选选中型号并清除其他型号，不触碰扩容等非�
   await adapter.selectModel('a100');
   assert.deepEqual(adapter.page.boxes.map(box=>box.checked),[false,false,false,true,true]);
 });
+test('型号异步到达时重读精确选项，不会把先出现的 5090 D 当作 5090', async () => {
+  const adapter=modelAdapter(['RTX 5090 D(1/8)'],{'RTX 5090 D(1/8)':{checked:false}});
+  const read=adapter.modelFilter.bind(adapter);
+  let reads=0;
+  adapter.modelFilter=async model=>{
+    if(++reads===2)adapter.page.boxes.push(fakeCheckbox('RTX 5090(0/8)',{checked:true}));
+    return read(model);
+  };
+  await adapter.selectModel('RTX 5090');
+  assert.deepEqual(checkedNames(adapter),['RTX 5090(0/8)']);
+  assert.deepEqual(adapter.page.changes,[]);
+});
 test('括号显存版本不能冒充基础型号，找不到型号时不改变原选项', async () => {
   const adapter=modelAdapter(['RTX 4090(48GB)(1/8)','RTX 4090D(1/8)','A100(1/8)']);
   await assert.rejects(()=>adapter.selectModel('RTX 4090'),error=>error.code==='MODEL_MISSING');

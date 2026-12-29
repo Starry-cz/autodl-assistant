@@ -277,7 +277,9 @@ textarea { resize: vertical; line-height: 1.65; }
 .queue-panel.collapsed { min-height: 0; }
 .queue-panel.collapsed .tasks, .queue-panel.collapsed #removed-submissions { display: none; }
 .queue-panel.collapsed .panel-heading { margin-bottom: 0; }
-.queue-tools { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex: none; }
+.queue-tools { display: flex; align-items: center; gap: 8px; flex: none; }
+.queue-panel .panel-heading { align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 10px; }
+.queue-panel .panel-heading h2 { margin-bottom: 0; }
 .scheduler-settings { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; row-gap: 5px; margin-bottom: 16px; padding-block: 8px; border-block: 1px solid var(--line); }
 .scheduler-settings label { margin: 0; }
 .scheduler-field { display: inline-flex; align-items: center; gap: 6px; }
@@ -304,7 +306,7 @@ textarea { resize: vertical; line-height: 1.65; }
 .badge.neutral { color: var(--muted); border-color: var(--line); background: var(--surface); }
 .task-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--text-secondary); font-size: var(--font-small); }
 .task-meta span { overflow-wrap: anywhere; max-width: 100%; }
-.task-meta span + span::before { content: '·'; margin-right: 10px; color: var(--muted); }
+.task-meta span + span::before, .task-bottom small span + span::before { content: '·'; margin-right: 8px; color: var(--muted); }
 .task-progress { margin-top: 12px; color: var(--text-secondary); font-size: var(--font-small); line-height: 1.65; overflow-wrap: anywhere; }
 .task-progress.error { color: var(--danger); }
 /* 在原任务卡内补充监测事实，不增加新的面板或改变两列布局。 */
@@ -312,8 +314,12 @@ textarea { resize: vertical; line-height: 1.65; }
 .task-monitor-summary > span { min-width: 0; overflow-wrap: anywhere; }
 .task-monitor-summary strong { color: var(--text); font-weight: 500; }
 .task-monitor-summary time, .task-next-check { font-variant-numeric: tabular-nums; }
-.task-bottom { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.task-bottom small { color: var(--muted); font-size: var(--font-meta); line-height: 1.65; }
+.task-monitor-time { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.task-card .task-monitor-time { flex-basis: 100%; }
+.task-bottom { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-top: 8px; }
+.task-bottom small, .task-instance { color: var(--muted); font-size: var(--font-meta); line-height: 1.65; }
+.task-instance { display: block; margin-top: 8px; overflow-wrap: anywhere; }
+.task-bottom small { display: flex; flex-wrap: wrap; gap: 2px 8px; }
 .task-buttons { display: flex; flex-wrap: wrap; gap: 3px; margin-left: auto; }
 .task-buttons [data-command="delete"] { color: var(--danger); }
 .task-buttons [data-command="delete"]:hover { background: #fff4f5; }

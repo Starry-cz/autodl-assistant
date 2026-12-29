@@ -44,7 +44,7 @@ test('克隆流程的点击只允许“更多”“克隆实例”“继续”�
 
 test('原实例开机限定目标行和确认标题，落盘后才点击确定', () => {
   assert.ok(bootStart >= 0 && bootEnd > bootStart);
-  assert.match(bootSource, /findInstanceRow\(t.config.sourceId, t.config.gpuModel\)/);
+  assert.match(bootSource, /findInstanceRow\(t\.config\.sourceId, t\.config\.gpuModel, \{ bootProbe: !!capped \}\)/);
   assert.match(bootSource, /readInstanceRow\(row, t.config.gpuModel\)/);
   assert.ok(bootSource.indexOf('validateBootSource(t.config, info)') < bootSource.indexOf('await start.click()'));
   assert.match(bootSource, /validateBootSource\(t.config, info\)/);

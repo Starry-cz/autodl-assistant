@@ -116,11 +116,110 @@ test('克隆不使用型号汇总预筛，仍打开源实例克隆页并扫描�
   assert.equal(probe.source, source); assert.equal(probe.hosts[0].id, 'a1'); assert.equal(probe.timing.catalogMs, 0);
 });
 
+function raceList(pages, available = 0) {
+  const { adapter, view } = listAdapter({ 北京B区: pages });
+  const source = { id: 'offline012-abcdef01', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, hostNumber: '805机',
+    stopped: true, sourceCuda: '12.8', extraDiskGB: 200 };
+  const task = { id: 'one', ownerId: 'account', attempts: 4, config: config({ mode: 'clone', sourceId: source.id,
+    raceBoot: true, copyDataDisk: true, scanScope: 'first-page', fullScanSeconds: 10, pollSeconds: 3,
+    maxGpuHourly: null, maxTotalHourly: null, maxStorageDaily: null }) };
+  const inspection = { source, row: {}, taskId: task.id, ownerId: task.ownerId, sourceId: source.id,
+    attempt: task.attempts, page: adapter.page, at: Date.now() };
+  adapter.page.url = () => 'https://www.autodl.com/console/instance/list';
+  adapter.setSession('ready'); adapter.verifyTaskOwner = async () => {};
+  adapter.cloneCache = { key: [task.id, source.id, true].join('|'), at: Date.now(), checkedAt: Date.now() };
+  adapter.openClone = async () => { view.gotoCalls++; return source; };
+  adapter.selectModel = async () => ({ gpuModel: source.gpuModel, available, total: 256 });
+  catalogResult(adapter, view, [catalogRegion(source.region, { available, total: 256 })]);
+  return { adapter, view, task, inspection, run: () => adapter.probe(task, { inspection }) };
+}
+
+test('组合任务零库存跳过长列表，复查时即使汇总为零也能发现首页刚释放的卡', async () => {
+  const f = raceList([[row('748')], [row('790')]]);
+  const empty = await f.run();
+  assert.equal(empty.catalogOnly, true); assert.equal(empty.catalogTotal, 256);
+  assert.equal(f.view.gotoCalls, 0); assert.equal(f.view.reads, 0); assert.equal(f.adapter.probed, null);
+  f.adapter.cloneCache.checkedAt -= 10001;
+  const hit = await f.run();
+  assert.equal(f.adapter.probed.taskId, f.task.id); assert.equal(hit.hosts[0].number, '748机');
+  assert.equal(f.view.nextClicks, 0); assert.equal(f.view.catalogCalls, 2);
+});
+
+test('组合任务预筛要求本轮绑定和有效克隆地址，缺项、相似型号、零总量与异常按原流程处理', async () => {
+  for (const patch of [{ total: 0 }, { available: null }, { available: '0' }, { model: 'RTX 4090D' }, { disabled: true }]) {
+    const f = raceList([[row('748')]]);
+    catalogResult(f.adapter, f.view, [catalogRegion('北京B区', patch)]);
+    assert.equal((await f.run()).hosts[0].id, '748');
+  }
+  for (const change of [f => { f.inspection.attempt--; }, f => { f.inspection.ownerId = 'other'; },
+    f => { f.inspection.at -= 3000; }, f => { f.adapter.cloneCache.at -= 60001; },
+    f => { f.adapter.cloneCache.key += '_old'; }, f => { f.adapter.cloneCache = null; }]) {
+    const f = raceList([[row('748')]]); change(f);
+    assert.equal((await f.run()).hosts[0].id, '748');
+  }
+  const f = raceList([[row('748')]]);
+  for (const [code, retryable] of [['INVENTORY_AUTH', false], ['INVENTORY_SESSION', false], ['INVENTORY_UNAVAILABLE', true]]) {
+    f.adapter.taskGpuCatalog = async () => { throw new AppError(code, '合成异常', { retryable }); };
+    await assert.rejects(f.run(), e => e.code === code);
+  }
+  assert.equal(f.view.gotoCalls, 0);
+  f.adapter.taskGpuCatalog = async () => { throw new AppError('INVENTORY_UNAVAILABLE', '格式不支持'); };
+  assert.equal((await f.run()).hosts[0].id, '748');
+});
+
+test('同区空卡全部在首页且扩容不足时记录原因，未把未翻页的结果计为完整扫描', async () => {
+  const f = raceList([[row('112', { free: 1, disk: 100 })], [row('900', { free: 0 })]], 1);
+  const result = await f.run();
+  assert.equal(f.view.nextClicks, 0); assert.equal(result.complete, false); assert.equal(result.scope, 'first-page');
+  assert.match(result.summary, /112机 空闲 1 张，可扩容 100 GB，需 200 GB/);
+  assert.equal(f.adapter.probed, null);
+});
+
+test('汇总未读齐、页面数字变化或首次复核均保留后页命中机会', async () => {
+  for (const scenario of ['remaining', 'changed', 'cold', 'unknown', 'zeroChanged']) {
+    const f = raceList([[row('111', { disk: 20, free: 1 })], [row('748', { free: 1 })]], scenario === 'remaining' ? 2 : 1);
+    if (scenario === 'changed') f.adapter.selectModel = async () => ({ available: 2, total: 256 });
+    if (scenario === 'cold') f.adapter.cloneCache = null;
+    if (scenario === 'unknown') f.adapter.selectModel = async () => null;
+    if (scenario === 'zeroChanged') {
+      catalogResult(f.adapter, f.view, [catalogRegion('北京B区', { available: 0, total: 256 })]);
+      f.adapter.cloneCache.checkedAt -= 10001;
+    }
+    const result = await f.run();
+    assert.equal(f.view.nextClicks, 1, scenario); assert.equal(result.hosts[1].id, '748');
+    assert.equal(f.adapter.probed.taskId, f.task.id);
+  }
+});
 test('完整翻页：第一页有卡但CUDA不符，继续翻到后页找到合格主机', async () => {
   const { adapter, view } = listAdapter({ 北京B区: [[oldCuda('h1'), oldCuda('h2')], [row('h3')]] });
   const scan = await adapter.scanHosts('北京B区', { config: config() });
   assert.equal(scan.found, true); assert.equal(scan.pages, 2); assert.equal(view.nextClicks, 1);
   assert.deepEqual(scan.hosts.map(h => h.id), ['h1', 'h2', 'h3']);
+});
+test('组合克隆仅在本轮原机行仍可核实时复用，行失效时重新定位，已开机时禁止进入菜单', async () => {
+  const sourceId = 'offline012-abcdef01';
+  const task = { id: 'one', ownerId: 'account', attempts: 4, config: config({ mode: 'clone', sourceId, raceBoot: true,
+    maxGpuHourly: null, maxTotalHourly: null, maxStorageDaily: null }) };
+  for (const kind of ['fresh', 'expired', 'reordered', 'running', 'other-round']) {
+    const adapter = new AutoDLBrowserAdapter('unused-clone-profile');
+    const page = adapter.page = { url: () => 'https://www.autodl.com/console/instance/list' };
+    const row = { getByRole: () => null }, info = { id: sourceId, gpuModel: task.config.gpuModel, gpuCount: 1, region: '北京B区', stopped: true };
+    const inspection = { taskId: task.id, ownerId: task.ownerId, attempt: kind === 'other-round' ? 3 : 4, page, row, sourceId,
+      at: Date.now() - (kind === 'expired' ? 2200 : 20) };
+    let lookups = 0, reads = 0;
+    adapter.checkPage = async () => {};
+    adapter.findInstanceRow = async () => { lookups++; return { row, info }; };
+    adapter.readInstanceRow = async () => {
+      reads++;
+      if (kind === 'running') return { ...info, stopped: false, running: true };
+      if (kind === 'reordered' && !lookups) return { ...info, id: 'another123-abcdef01' };
+      return info;
+    };
+    adapter.cloneClick = async () => { throw Error('menu-boundary'); };
+    await assert.rejects(adapter.openClone(task, inspection), kind === 'running' ? /关机/ : /menu-boundary/);
+    assert.equal(lookups, ['expired', 'other-round', 'reordered'].includes(kind) ? 1 : 0, kind);
+    if (kind === 'fresh') assert.equal(reads, 2);
+  }
 });
 test('首页模式只读第一页，不翻页，也不声称已遍历', async () => {
   const { adapter, view } = listAdapter({ 北京B区: [[oldCuda('h1'), oldCuda('h2')], [row('h3')]] });
@@ -160,6 +259,29 @@ test('多地区都读到末页且没有合格主机时，才说明已完整检�
 // 合成“型号筛选”：absent 表示当前地区没有此型号，与真实 selectModel 抛出的错误一致。
 const missingIn = (adapter, view, regions, extra = {}) => { adapter.selectModel = async model => {
   if (regions.includes(view.region)) throw new AppError('MODEL_MISSING', '合成：当前地区没有“' + model + '”', { absent: true, ...extra }); }; };
+test('组合任务暂时缺少精确型号时保留原机检查，库存记为未知，恢复后可再次命中', async () => {
+  const { adapter, view } = listAdapter({ 北京B区: [[row('target')]] });
+  const source = { id: 'offline012-abcdef01', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, stopped: true, sourceCuda: '12.8', extraDiskGB: 200 };
+  const task = { id: 'race', config: config({ mode: 'clone', raceBoot: true, sourceId: source.id,
+    maxGpuHourly: null, maxTotalHourly: null, maxStorageDaily: null }) };
+  adapter.openClone = async () => source;
+  missingIn(adapter, view, ['北京B区']);
+  const probe = await adapter.probe(task);
+  assert.equal(probe.complete, false); assert.equal(probe.source, source); assert.equal(view.reads, 0);
+  assert.match(probe.summary, /下一轮继续检查/); assert.equal(adapter.probed, null);
+  const sample = marketSample(task.config, probe, { at: 1, scope: 'full' });
+  assert.equal(sample.status, 'unknown'); assert.equal(sample.knownAvailable, null);
+  adapter.selectModel = async () => { throw new AppError('MODEL_MISSING', '同名多项'); };
+  await assert.rejects(adapter.probe(task), /同名多项/);
+  adapter.selectModel = async () => {};
+  assert.equal((await adapter.probe(task)).hosts[0].id, 'target');
+  assert.equal(adapter.probed.taskId, task.id);
+  missingIn(adapter, view, ['北京B区']);
+  adapter.startBaseline = async () => ({ close: async () => {} });
+  await assert.rejects(adapter.prepare(task, { region: source.region, id: 'target' }, source),
+    error => error.code === 'RESOURCE_GONE' && error.race);
+  assert.equal(adapter.prepared, null);
+});
 test('多地区：某地区没有此型号时跳过该地区，继续检查其他地区并命中', async () => {
   const { adapter, view } = listAdapter({ 北京B区: [[row('a1')]], 西北B区: [[row('b1')]] });
   missingIn(adapter, view, ['北京B区']);
